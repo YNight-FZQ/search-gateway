@@ -117,21 +117,21 @@ test('后台保存和重启后，对话使用实际启用的搜索渠道决定�
 
   const env = { SEARCH_AUTO: 'intent', TAVILY_API_KEYS: '' };
   const f = await start(t, file, env, model);
-  assert.deepEqual(await ask(f), ['gateway_web_fetch']);
+  assert.deepEqual(await ask(f), ['web_fetch']);
   const draft = await (await f.admin()).json();
   draft.channels.find((channel) => channel.id === 'tavily').keys.push({
     label: '搜索渠道密钥', secret: TAVILY_OK, enabled: true,
   });
   assert.equal((await f.admin({ method: 'PUT', body: draft })).status, 200);
-  assert.deepEqual(await ask(f), ['gateway_web_search', 'gateway_web_fetch']);
+  assert.deepEqual(await ask(f), ['web_search', 'web_fetch']);
   await f.close();
 
   const restarted = await start(t, file, env, model);
-  assert.deepEqual(await ask(restarted), ['gateway_web_search', 'gateway_web_fetch']);
+  assert.deepEqual(await ask(restarted), ['web_search', 'web_fetch']);
   const active = await (await restarted.admin()).json();
   active.channels.find((channel) => channel.id === 'tavily').enabled = false;
   assert.equal((await restarted.admin({ method: 'PUT', body: active })).status, 200);
-  assert.deepEqual(await ask(restarted), ['gateway_web_fetch']);
+  assert.deepEqual(await ask(restarted), ['web_fetch']);
 });
 
 test('后台保存即切换渠道和访问密钥，保留同一凭证的冷却并在重启后恢复', async (t) => {

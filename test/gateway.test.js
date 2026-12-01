@@ -260,6 +260,7 @@ function modelStream(res, protocol, value) {
 }
 
 for (const [protocol, path] of Object.entries(paths)) {
+  const [searchName, fetchName] = protocol === 'chat' ? ['WebSearch', 'WebFetch'] : ['web_search', 'web_fetch'];
   for (const stream of [false, true]) {
     test(protocol + (stream ? ' 双端流式搜索后抓取正文' : ' 非流式客户端可接仅支持流式的上游'), async (t) => {
       let processed = 0;
@@ -268,14 +269,14 @@ for (const [protocol, path] of Object.entries(paths)) {
         const context = JSON.stringify(body[kind === 'responses' ? 'input' : 'messages']);
         const names = body.tools?.map((tool) => tool.name ?? tool.function?.name) ?? [];
         if (++processed === 1) {
-          assert.ok(names.includes('gateway_web_search'));
-          return modelStream(res, kind, toolCalls(kind, [['gateway_web_search', { query: '最新发布公告' }, 'call_search']]));
+          assert.ok(names.includes(searchName));
+          return modelStream(res, kind, toolCalls(kind, [[searchName, { query: '最新发布公告' }, 'call_search']]));
         }
         if (processed === 2) {
           assert.match(context, new RegExp(SNIPPET));
           assert.doesNotMatch(context, new RegExp(FACT));
-          assert.ok(names.includes('gateway_web_fetch'));
-          return modelStream(res, kind, toolCalls(kind, [['gateway_web_fetch', { url: ARTICLE }, 'call_fetch']]));
+          assert.ok(names.includes(fetchName));
+          return modelStream(res, kind, toolCalls(kind, [[fetchName, { url: ARTICLE }, 'call_fetch']]));
         }
         assert.match(context, new RegExp(FACT));
         return modelStream(res, kind, answer(kind, '原文写明“' + FACT + '”。来源 ' + ARTICLE));
@@ -798,10 +799,10 @@ test('DSH、Kimi 和 Codex 的独立 HTTP 接口及出处和缓存隔离', async
 test('Anthropic 按工具来源限制访问并以类型化错误报告，use_cache=false 强制读正文', async (t) => {
   const run = ordinary('messages', 'run_local', { query: { type: 'string' } });
   const f = await fixture(t, { model(res, kind, body) {
-    if (!JSON.stringify(body.messages.at(-1)).includes('gateway_web_fetch')) {
+    if (!JSON.stringify(body.messages.at(-1)).includes('web_fetch')) {
       const already = body.messages.at(-1)?.content;
       if (!Array.isArray(already) || already[0]?.tool_use_id !== 'fetch_1') {
-        return json(res, toolCalls(kind, [['gateway_web_fetch', { url: ARTICLE }, 'fetch_1']]));
+        return json(res, toolCalls(kind, [['web_fetch', { url: ARTICLE }, 'fetch_1']]));
       }
     }
     return json(res, answer(kind, '已处理 ' + ARTICLE));
@@ -825,15 +826,41 @@ test('Anthropic 按工具来源限制访问并以类型化错误报告，use_cac
   assert.equal((await f.post('/v1/messages', unsupported)).status, 400);
 });
 
+test('询问是否有 WebSearch 或 WebFetch 时提供相应的工具声明', async (t) => {
+  const f = await fixture(t, { env: { SEARCH_AUTO: 'intent' } });
+  const questions = { chat: '你有没有websearch工具？', responses: '你支持 web_search 吗？', messages: '你能用 WebFetch 吗？' };
+  for (const [protocol, path] of Object.entries(paths)) {
+    const response = await f.post(path, input(protocol, questions[protocol]));
+    assert.equal(response.status, 200);
+    const request = f.modelCalls.at(-1).body;
+    const definitions = request.tools.map((tool) => tool.function ?? tool);
+    assert.deepEqual(definitions.map(({ name }) => name), ['web_search', 'web_fetch']);
+    assert.match(definitions[0].description, /WebSearch（联网搜索）/);
+    assert.match(definitions[1].description, /WebFetch（网页抓取）/);
+    assert.equal(request.tool_choice, undefined);
+  }
+  const blocked = await f.post(paths.chat, input('chat', '不要使用 web_search 或 WebFetch，请用本地资料'));
+  assert.equal(blocked.status, 200);
+  assert.equal(f.modelCalls.at(-1).body.tools, undefined);
+  const legacy = await f.post(paths.chat, input('chat', '你能做什么？', {
+    tools: [{ type: 'builtin_function', function: { name: '$web_search' } }],
+  }));
+  assert.equal(legacy.status, 200);
+  assert.deepEqual(f.modelCalls.at(-1).body.tools.map((tool) => tool.function.name), ['web_search']);
+  assert.equal(f.searchCalls.length, 0);
+  assert.equal(f.pageCalls.length, 0);
+});
+
 test('只声明 WebFetch 时补齐搜索，同时遵守强制工具、允许表和明确禁止联网', async (t) => {
   const f = await fixture(t, { env: { SEARCH_AUTO: 'intent' } });
   const fetch = ordinary('chat', 'webfetch', { url: { type: 'string' }, format: { type: 'string' } }, ['url']);
   const edit = ordinary('chat', 'edit', { file: { type: 'string' } });
-  const badAlias = ordinary('chat', 'WebSearch', { query: { type: 'integer' } });
+  const clientSearch = ordinary('chat', 'web_search', { query: { type: 'integer' } });
   const query = '请联网搜索最新公告并读原文';
   const sent = (n) => f.modelCalls[n].body.tools.map((tool) => tool.name ?? tool.function.name);
-  await f.post(paths.chat, input('chat', query, { tools: [fetch, badAlias] }));
-  assert.deepEqual(sent(0), ['WebSearch', 'gateway_web_fetch', 'gateway_web_search']);
+  await f.post(paths.chat, input('chat', query, { tools: [fetch, clientSearch] }));
+  assert.deepEqual(sent(0), ['web_search', 'webfetch']);
+  assert.deepEqual(f.modelCalls[0].body.tools[0], clientSearch);
   await f.post(paths.chat, input('chat', query, { tools: [fetch, edit], tool_choice: { type: 'function', function: { name: 'edit' } } }));
   assert.deepEqual(sent(1), ['edit']);
   assert.equal(f.modelCalls[1].body.tool_choice.function.name, 'edit');
@@ -848,6 +875,34 @@ test('只声明 WebFetch 时补齐搜索，同时遵守强制工具、允许表�
     tool_choice: { type: 'allowed_tools', allowed_tools: { mode: 'required', tools: [{ type: 'function', function: { name: 'edit' } }] } } }));
   assert.deepEqual(sent(4), ['edit']);
   assert.equal(f.modelCalls[4].body.tool_choice, 'required');
+  await f.post(paths.chat, input('chat', query, { tools: [fetch, edit], tool_choice: { type: 'function', function: { name: 'webfetch' } } }));
+  assert.deepEqual(sent(5), ['webfetch']);
+  assert.equal(f.modelCalls[5].body.tool_choice.function.name, 'webfetch');
+  await f.post(paths.chat, input('chat', query, { tools: [fetch, edit] }));
+  assert.deepEqual(sent(6), ['edit', 'webfetch', 'web_search']);
+  assert.equal(f.searchCalls.length, 0);
+  assert.equal(f.pageCalls.length, 0);
+});
+
+test('Responses 沿用工具组中的名称，只提供缺少的网页工具', async (t) => {
+  const f = await fixture(t, { env: { SEARCH_AUTO: 'intent' } });
+  const search = { type: 'namespace', name: 'functions', description: '客户端工具',
+    tools: [ordinary('responses', 'SearchWeb', { query: { type: 'string' } })] };
+  const fetch = { type: 'namespace', name: 'browser', description: '网页阅读工具',
+    tools: [ordinary('responses', 'FetchURL', { url: { type: 'string' } })] };
+
+  for (const [declared, added] of [
+    [[search], ['web_fetch']],
+    [[fetch], ['web_search']],
+    [[search, fetch], []],
+    [[fetch, { type: 'web_search' }], ['web_search']],
+  ]) {
+    const response = await f.post(paths.responses, input('responses', '请联网搜索官方公告，再读取原文', { tools: declared }));
+    assert.equal(response.status, 200);
+    const sent = f.modelCalls.at(-1).body.tools;
+    assert.deepEqual(sent.filter((tool) => tool.type === 'namespace'), declared.filter((tool) => tool.type === 'namespace'));
+    assert.deepEqual(sent.filter((tool) => tool.type === 'function').map((tool) => tool.name), added);
+  }
   assert.equal(f.searchCalls.length, 0);
   assert.equal(f.pageCalls.length, 0);
 });
@@ -855,7 +910,7 @@ test('只声明 WebFetch 时补齐搜索，同时遵守强制工具、允许表�
 test('混合回合执行网页调用并保留本地工具编号，客户端回传结果后可完整继续', async (t) => {
   const f = await fixture(t, { model(res, kind, body, count) {
     if (count === 1) return json(res, toolCalls(kind, [
-      ['gateway_web_search', { query: '公告' }, 'call_search'],
+      ['WebSearch', { query: '公告' }, 'call_search'],
       ['edit', { file: '记录.md' }, 'call_edit'],
     ]));
     assert.match(JSON.stringify(body.messages), new RegExp(SNIPPET));
@@ -872,26 +927,39 @@ test('混合回合执行网页调用并保留本地工具编号，客户端回�
   assert.equal(f.searchCalls.length, 1);
 });
 
-test('Responses 混合使用 previous_response_id 时补隐藏的工具结果并隔离令牌', async (t) => {
+test('Responses 保留同名的命名空间工具并隔离上一轮的网页结果', async (t) => {
   const f = await fixture(t, { model(res, kind, body, count) {
-    if (count === 1) return json(res, toolCalls(kind, [
-      ['gateway_web_search', { query: '独立存储续接' }, 'web_pending'],
-      ['edit', { file: '记录.md' }, 'edit_pending'],
-    ]));
+    if (count === 1) {
+      assert.ok(body.tools.some((tool) => tool.type === 'function' && tool.name === 'web_search_2'));
+      const reply = toolCalls(kind, [
+        ['web_search_2', { query: '独立存储续接' }, 'web_pending'],
+        ['web_search', { file: '记录.md' }, 'local_pending'],
+        ['web_search_2', { query: '站内说明' }, 'knowledge_pending'],
+      ]);
+      reply.output[2].namespace = 'knowledge';
+      return json(res, reply);
+    }
     assert.equal(body.previous_response_id, 'resp_test');
     const pending = body.input.find((item) => item.call_id === 'web_pending');
     if (count === 2) assert.match(pending.output, new RegExp(SNIPPET));
     else assert.equal(pending, undefined);
-    assert.equal(body.input.at(-1).call_id, 'edit_pending');
+    assert.deepEqual(body.input.slice(-2).map((item) => item.call_id), ['local_pending', 'knowledge_pending']);
     return json(res, answer(kind, '收到本地工具结果'));
   } });
   const initial = await (await f.post(paths.responses, input('responses', '查公告并写入记录', {
-    tools: [...tools('responses'), ordinary('responses', 'edit', { file: { type: 'string' } })],
+    tools: [...tools('responses'),
+      { type: 'namespace', name: 'functions', description: '本地文件工具',
+        tools: [ordinary('responses', 'web_search', { file: { type: 'string' } })] },
+      { type: 'namespace', name: 'knowledge', description: '知识库查询',
+        tools: [ordinary('responses', 'web_search_2', { query: { type: 'string' } })] }],
     store: true,
   }))).json();
   const local = initial.output.filter((item) => item.type === 'function_call');
-  assert.deepEqual(local.map((item) => item.call_id), ['edit_pending']);
-  const continuation = { previous_response_id: initial.id, input: [{ type: 'function_call_output', call_id: local[0].call_id, output: '已写入' }] };
+  assert.deepEqual(local.map((item) => item.call_id), ['local_pending', 'knowledge_pending']);
+  assert.equal(local[1].namespace, 'knowledge');
+  const continuation = { previous_response_id: initial.id, input: local.map((item) => ({
+    type: 'function_call_output', call_id: item.call_id, output: '已处理',
+  })) };
   assert.equal((await f.post(paths.responses, continuation)).status, 200);
   assert.equal((await f.post(paths.responses, continuation, { token: 'sk-beta' })).status, 200);
   assert.equal(f.searchCalls.length, 1);
@@ -900,11 +968,11 @@ test('Responses 混合使用 previous_response_id 时补隐藏的工具结果并
 test('Messages 混合回合续接会保留正文并继续计入 max_uses', async (t) => {
   const f = await fixture(t, { model(res, kind, body, count) {
     if (count === 1) return json(res, toolCalls(kind, [
-      ['gateway_web_fetch', { url: ARTICLE }, 'fetch_round_1'],
+      ['web_fetch', { url: ARTICLE }, 'fetch_round_1'],
       ['edit', { file: '记录.md' }, 'edit_round_1'],
     ]));
     assert.match(JSON.stringify(body.messages), new RegExp(FACT));
-    if (count === 2) return json(res, toolCalls(kind, [['gateway_web_fetch', { url: ARTICLE }, 'fetch_round_2']]));
+    if (count === 2) return json(res, toolCalls(kind, [['web_fetch', { url: ARTICLE }, 'fetch_round_2']]));
     assert.match(body.messages.at(-1).content[0].content, /max_uses_exceeded/);
     return json(res, answer(kind, '已完成'));
   } });
@@ -928,13 +996,13 @@ test('普通工具保留 DSH 多查询和 Hermes 批量抓取参数，单页失�
   const f = await fixture(t, { model(res, kind, body, count) {
     if (count === 1) {
       const byName = new Map(body.tools.map((tool) => [tool.function.name, tool.function.parameters]));
-      assert.equal(byName.get('gateway_web_search').properties.queries.items.type, 'string');
-      assert.equal(byName.get('gateway_web_fetch').properties.urls.items.type, 'string');
-      return json(res, toolCalls(kind, [['gateway_web_search', { queries: ['公告', '更新'] }, 'batch_search']]));
+      assert.equal(byName.get('web_search').properties.queries.items.type, 'string');
+      assert.equal(byName.get('web_extract').properties.urls.items.type, 'string');
+      return json(res, toolCalls(kind, [['web_search', { queries: ['公告', '更新'] }, 'batch_search']]));
     }
     const result = JSON.parse(body.messages.at(-1).content);
     assert.equal(result.items.length, 2);
-    if (count === 2) return json(res, toolCalls(kind, [['gateway_web_fetch', { urls: [ARTICLE, binary], char_limit: 100 }, 'batch_fetch']]));
+    if (count === 2) return json(res, toolCalls(kind, [['web_extract', { urls: [ARTICLE, binary], char_limit: 100 }, 'batch_fetch']]));
     assert.match(result.items[0].content, new RegExp(FACT));
     assert.equal(result.items[1].errorCode, 'unsupported_content_type');
     return json(res, answer(kind, FACT));
