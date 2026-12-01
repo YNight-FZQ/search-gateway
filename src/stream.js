@@ -1,5 +1,30 @@
+function openModelStream(res, headers) {
+  if (!res.headersSent) res.writeHead(200, { ...headers, 'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' });
+}
+
+export function keepModelStreamAlive(res, headers, interval, signal) {
+  const timer = setInterval(() => {
+    if (signal.aborted || res.destroyed || res.writableEnded || res.writableNeedDrain) return;
+    openModelStream(res, headers);
+    res.write(': keep-alive\n\n');
+  }, interval);
+  timer.unref();
+  const stop = () => clearInterval(timer);
+  res.once('finish', stop);
+  res.once('close', stop);
+}
+
+export function writeModelStreamError(res, protocol, error) {
+  if (protocol === 'chat') return res.end('data: ' + JSON.stringify({ error }) + '\n\ndata: [DONE]\n\n');
+  const body = protocol === 'messages' ? { type: 'error', error } : {
+    type: 'error', sequence_number: 0, code: error.type, message: error.message, param: null,
+  };
+  return res.end('event: error\ndata: ' + JSON.stringify(body) + '\n\n');
+}
+
 export function writeModelStream(res, protocol, original, reply, headers = {}) {
-  res.writeHead(200, { ...headers, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' });
+  openModelStream(res, headers);
   let sequence = 0;
   const event = (type, value) => {
     const data = protocol === 'responses' ? { type, sequence_number: sequence++, ...value } : { type, ...value };

@@ -72,6 +72,7 @@ test('管理后台用独立的 Bearer 密钥，匿名页面和管理响应只含
   assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
   const html = await page.text();
   assert.match(html, /管理员密钥/);
+  assert.match(html, /运行状态/);
   assert.ok(!html.includes(ADMIN) && !html.includes(TAVILY_OK));
   for (const response of [await f.admin({ token: undefined }), await f.admin({ token: CLIENT }),
     await f.request(`${ADMIN_PREFIX}/api/config?key=${ADMIN}`)]) {
@@ -96,6 +97,35 @@ test('管理后台用独立的 Bearer 密钥，匿名页面和管理响应只含
   assert.equal((await f.admin({ method: 'PUT', body: config })).status, 400);
   assert.equal((await (await f.admin()).json()).revision, 0);
   await f.close();
+});
+
+test('运行状态由管理员读取，显示上游、流式首事件以及渠道切换和额度错误', async (t) => {
+  const { directory, file } = dataFile();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = await start(t, file, { TAVILY_API_KEYS: TAVILY_BAD, BRAVE_SEARCH_API_KEYS: BRAVE_OK },
+    () => Response.json({ id: 'chatcmpl-test', choices: [{ message: { role: 'assistant', content: '已收到' } }] }));
+  const runtimePath = '/api/runtime';
+  assert.equal((await f.admin({ token: CLIENT }, runtimePath)).status, 401);
+  assert.equal((await (await f.search(CLIENT)).json()).provider, 'brave');
+  const streamed = await f.request('/v1/chat/completions', { method: 'POST', token: CLIENT, body: {
+    model: 'test-model', stream: true, messages: [{ role: 'user', content: '请联网搜索一条公告' }],
+  } });
+  assert.equal(streamed.status, 200);
+  assert.match(await streamed.text(), /\[DONE\]/);
+  const result = await f.admin({}, runtimePath);
+  assert.equal(result.status, 200);
+  const body = await result.text();
+  assert.ok(!body.includes(ADMIN) && !body.includes(TAVILY_BAD) && !body.includes(BRAVE_OK));
+  const { upstream, streamFirstEvent, channels } = JSON.parse(body);
+  assert.equal(upstream.attempts, 1);
+  assert.equal(upstream.lastStatus, 200);
+  assert.ok(upstream.lastSuccessAt);
+  assert.equal(streamFirstEvent.count, 1);
+  const [tavily, brave] = channels;
+  assert.equal(tavily.quotaErrors, 1);
+  assert.equal(tavily.fallbacks, 1);
+  assert.equal(brave.successes, 1);
+  assert.ok(brave.lastSuccessAt);
 });
 
 test('后台保存和重启后，对话使用实际启用的搜索渠道决定是否提供搜索工具', async (t) => {

@@ -71,6 +71,11 @@ function showLogin(message = '') {
   $('channel-detail').replaceChildren();
   $('gateway-list').replaceChildren();
   $('channel-list').replaceChildren();
+  $('runtime-view').open = false;
+  $('runtime-channels').replaceChildren();
+  $('runtime-upstream').textContent = '暂无统计';
+  $('runtime-stream').textContent = '';
+  $('runtime-since').textContent = '';
   $('workspace').hidden = true;
   $('sign-in').hidden = false;
   $('admin-key').value = '';
@@ -83,6 +88,7 @@ function syncActions() {
   $('reload').disabled = busy;
   $('refresh-quotas').disabled = dirty || busy;
   $('refresh-quotas').hidden = pane !== 'channels';
+  $('refresh-runtime').disabled = busy;
   $('sign-out').disabled = busy;
   $('channels-view').inert = busy;
   $('keys-view').inert = busy;
@@ -223,9 +229,32 @@ function render() {
   $('page-caption').textContent = channels ? '按列表顺序尝试已启用的渠道。' : '启停或撤销密钥后，保存即应用到新的请求。';
   $('channels-view').hidden = !channels;
   $('keys-view').hidden = channels;
+  $('runtime-view').hidden = !channels;
   if (channels) renderChannels();
   else renderKeys($('gateway-list'), config.gatewayKeys);
   syncActions();
+}
+
+async function renderRuntime() {
+  const { startedAt, upstream, streamFirstEvent, channels } = await request('/runtime');
+  const status = typeof upstream.lastStatus === 'number' ? 'HTTP ' + upstream.lastStatus : upstream.lastStatus;
+  $('runtime-upstream').textContent = status
+    ? `New API 最近响应 ${status}，等待响应头 ${numbers.format(upstream.lastMs)} 毫秒`
+    : 'New API 暂无请求';
+  $('runtime-stream').textContent = streamFirstEvent.count
+    ? `最近一次联网对话首个流事件用时 ${numbers.format(streamFirstEvent.lastMs)} 毫秒`
+    : '暂无联网流式对话';
+  $('runtime-since').textContent = '统计起始时间 ' + new Date(startedAt).toLocaleString('zh-CN');
+  $('runtime-channels').replaceChildren(...channels.map((channel) => {
+    const row = node('tr');
+    const name = node('th', NAMES[channel.provider] ?? channel.provider);
+    name.scope = 'row';
+    const timeoutRate = channel.attempts ? numbers.format(channel.timeouts / channel.attempts * 100) + '%' : '暂无';
+    const lastSuccess = channel.lastSuccessAt ? new Date(channel.lastSuccessAt).toLocaleString('zh-CN') : '暂无';
+    row.append(name, ...[numbers.format(channel.attempts), timeoutRate, numbers.format(channel.quotaErrors),
+      numbers.format(channel.fallbacks), lastSuccess].map((value) => node('td', value)));
+    return row;
+  }));
 }
 
 function openKeyDialog(list, index, gateway) {
@@ -314,6 +343,10 @@ $('refresh-quotas').addEventListener('click', () => void update(async () => {
   renderChannels();
   notify('notice', quotas.size ? `已读取 ${quotas.size} 枚密钥的额度信息` : '当前渠道暂无可读额度');
 }));
+$('runtime-view').addEventListener('toggle', () => {
+  if ($('runtime-view').open && adminKey) void update(renderRuntime);
+});
+$('refresh-runtime').addEventListener('click', () => void update(renderRuntime));
 $('add-gateway-key').addEventListener('click', () => openKeyDialog(config.gatewayKeys, undefined, true));
 $('cancel-key').addEventListener('click', () => $('key-dialog').close());
 $('key-dialog').addEventListener('close', () => { $('key-value').value = ''; editing = undefined; });

@@ -43,6 +43,27 @@
       </header>
       <p id="notice" class="notice main-notice" role="status"></p>
 
+      <details id="runtime-view" class="panel runtime-panel">
+        <summary>运行状态</summary>
+        <div class="panel-heading">
+          <div>
+            <p id="runtime-upstream" role="status">暂无统计</p>
+            <p id="runtime-stream"></p>
+          </div>
+          <button type="button" id="refresh-runtime">刷新状态</button>
+        </div>
+        <div class="runtime-table">
+          <table aria-label="搜索渠道运行统计">
+            <thead><tr>
+              <th scope="col">渠道</th><th scope="col">尝试次数</th><th scope="col">超时率</th>
+              <th scope="col">额度或限流错误</th><th scope="col">转至下一渠道</th><th scope="col">最近成功</th>
+            </tr></thead>
+            <tbody id="runtime-channels"></tbody>
+          </table>
+        </div>
+        <p id="runtime-since" class="hint runtime-since"></p>
+      </details>
+
       <section id="channels-view" class="channels-view" aria-label="搜索渠道管理">
         <section class="panel channel-list-panel" aria-labelledby="channels-heading">
           <div class="list-header"><h2 id="channels-heading">渠道顺序</h2><span id="channel-count"></span></div>

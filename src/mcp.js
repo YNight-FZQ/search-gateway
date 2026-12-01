@@ -48,9 +48,10 @@ export async function serveMcp(req, res, { allowedOrigins, owner, signal: reques
       observe(tool, result.provider, Date.now() - started, result.cached ? '缓存' : '成功');
       return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
     } catch (error) {
-      signal.throwIfAborted();
-      const status = error instanceof GatewayError ? error.status : 502;
-      const message = error instanceof GatewayError ? error.message : '网页工具调用失败';
+      const cause = signal.aborted ? signal.reason : error;
+      if (signal.aborted && !(cause instanceof GatewayError)) signal.throwIfAborted();
+      const status = cause instanceof GatewayError ? cause.status : 502;
+      const message = cause instanceof GatewayError ? cause.message : '网页工具调用失败';
       observe(tool, null, Date.now() - started, status);
       return { isError: true, content: [{ type: 'text', text: message }], structuredContent: { status, error: message } };
     }

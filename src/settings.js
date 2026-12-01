@@ -1,3 +1,5 @@
+import { readTrustedProxies } from './client-ip.js';
+
 export class GatewayError extends Error {
   constructor(status, message, toolCode) {
     super(message);
@@ -36,6 +38,8 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
   if (!['on', 'off'].includes(newApiWebProxy)) throw new Error('NEW_API_WEB_PROXY 只接受 on、off');
   const newApiPublicUrl = httpUrl('NEW_API_PUBLIC_URL');
   if (newApiPublicUrl && newApiPublicUrl.pathname !== '/') throw new Error('NEW_API_PUBLIC_URL 仅填写公网协议、域名和端口');
+  const newApiPublicMjImages = env.NEW_API_PUBLIC_MJ_IMAGES || 'off';
+  if (!['on', 'off'].includes(newApiPublicMjImages)) throw new Error('NEW_API_PUBLIC_MJ_IMAGES 只接受 on、off');
 
   const adminKey = env.GATEWAY_ADMIN_KEY?.trim() || '';
   if (adminKey && !/^[!-~]{1,512}$/.test(adminKey)) throw new Error('GATEWAY_ADMIN_KEY 须为 1 至 512 个无空格的 ASCII 字符');
@@ -101,6 +105,8 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
     newApi,
     newApiWebProxy: newApiWebProxy === 'on',
     newApiPublicUrl,
+    newApiPublicMjImages: newApiPublicMjImages === 'on',
+    trustedProxies: readTrustedProxies(env.GATEWAY_TRUSTED_PROXIES),
     adminKey,
     gatewayApiKeys,
     mcpEnabled: mcpEnabled === 'on',
@@ -112,6 +118,9 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
     upstreamStream,
     bodyLimit: integer('MAX_BODY_MB', 32, 1, 128) * 1024 * 1024,
     searchTimeout: integer('SEARCH_TIMEOUT_MS', 6500, 500, 60_000),
+    searchTotalTimeout: integer('SEARCH_TOTAL_TIMEOUT_MS', 20_000, 500, 300_000),
+    webRequestTimeout: integer('WEB_REQUEST_TIMEOUT_MS', 120_000, 500, 600_000),
+    sseHeartbeat: integer('SSE_HEARTBEAT_MS', 0, 0, 120_000),
     maxSearchCalls: integer('MAX_SEARCH_CALLS', 6, 1, 20),
     pageTimeout: integer('FETCH_TIMEOUT_MS', 12_000, 500, 60_000),
     extractFallback: env.FETCH_PROVIDER_FALLBACK === 'on',
@@ -122,6 +131,7 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
     searchProviders,
     searchCacheMs: integer('SEARCH_CACHE_SECONDS', 300, 0, 3600) * 1000,
     directRate: integer('DIRECT_REQUESTS_PER_MINUTE', 60, 1, 6000),
+    webRate: integer('WEB_OPERATIONS_PER_MINUTE', 60, 1, 6000),
     accessLog: env.ACCESS_LOG !== 'off',
     autoSearch,
   };

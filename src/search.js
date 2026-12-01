@@ -113,12 +113,15 @@ export function createSearchService(settings, fetchRequest = fetch, usage) {
         entry.lastStatus = Array.isArray(value) && !value.length ? '空结果' : '成功';
         entry.lastAttemptAt = Date.now();
         observe?.(name, entry.lastAttemptAt - started, entry.lastStatus);
+        usage?.observeSearch(name, entry.lastAttemptAt - started, entry.lastStatus);
         return { value, limited };
       } catch (error) {
-        if (signal.aborted) break;
-        entry.lastStatus = deadline.aborted ? '超时' : error.status ?? '失败';
+        if (signal.aborted && signal.reason?.name !== 'TimeoutError' && signal.reason?.status !== 504) break;
+        entry.lastStatus = deadline.aborted || error.status === 504 ? '超时' : error.status ?? '失败';
         entry.lastAttemptAt = Date.now();
         observe?.(name, entry.lastAttemptAt - started, entry.lastStatus);
+        usage?.observeSearch(name, entry.lastAttemptAt - started, entry.lastStatus);
+        if (signal.aborted) break;
         const pause = keyBackoff(error);
         // 查询或渠道本身失败时切换渠道，只有凭证相关失败才试同一渠道的其他密钥。
         if (!pause) break;
@@ -154,15 +157,18 @@ export function createSearchService(settings, fetchRequest = fetch, usage) {
     let successful = false;
     let quotaLimited = false;
     const parameters = { query, limit, topic, allow, block, recency, start };
-    const deadline = Number.isFinite(options.timeout) && options.timeout > 0
-      ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, Math.min(120_000, Math.floor(options.timeout * 1000))))]) : signal;
+    const requested = Number.isFinite(options.timeout) && options.timeout > 0 ? Math.max(1, Math.floor(options.timeout * 1000)) : Infinity;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(Math.min(settings.searchTotalTimeout, requested))]);
+    let previousProvider;
     for (const name of searchOrder) {
+      if (previousProvider) usage?.observeFallback(previousProvider);
+      previousProvider = name;
       const { value: results, limited } = await usePool(name, pools.get(name), deadline, async (request, credential) => {
         const raw = await searchAdapters[name](request, credential, parameters, searchProviders[name]);
         return normalizeHits(raw, parameters);
       }, options);
       signal.throwIfAborted();
-      if (deadline.aborted) throw new GatewayError(504, '搜索超过调用指定的时限');
+      if (deadline.aborted) throw new GatewayError(504, '搜索超过总时限');
       quotaLimited ||= limited;
       if (!results) continue;
       successful = true;

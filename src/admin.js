@@ -39,6 +39,7 @@ export function createAdminHandler({ adminKey, store, searchBackend, usage, appl
       throw new GatewayError(401, '管理员密钥缺失或不正确');
     }
     if (req.method === 'GET' && route === '/api/config') return sendJson(res, 200, configuration());
+    if (req.method === 'GET' && route === '/api/runtime') return sendJson(res, 200, usage.runtimeStatus());
     if (req.method === 'PUT' && route === '/api/config') {
       const body = await json(req, 1024 * 1024);
       signal.throwIfAborted();

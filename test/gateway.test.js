@@ -130,7 +130,7 @@ async function fixture(t, overrides = {}) {
     assert.deepEqual(handlerErrors, []);
   });
   function post(path, body, options = {}) {
-    const headers = { 'content-type': 'application/json' };
+    const headers = { 'content-type': 'application/json', ...options.headers };
     if (options.token !== null) headers.authorization = 'Bearer ' + (options.token ?? 'sk-alpha');
     if (options.anthropic) headers['x-api-key'] = options.anthropic;
     let data = JSON.stringify({ model: 'test-model', ...body });
@@ -416,6 +416,10 @@ test('同域名代理 New API 页面、资源和会话，模型和网关后台�
       req.resume();
       return json(res, { success: req.headers.cookie === 'session=fixture' });
     }
+    if (req.url.startsWith('/v1/tasks/demo/artifacts/video/content')) {
+      const ok = new URL(req.url, upstream).searchParams.get('access') === '测试签名';
+      return json(res, { ok }, ok ? 200 : 404);
+    }
     if (req.url === '/v1/models') return json(res, { data: [{ id: 'test-model' }] });
     if (req.url === '/static/js/index.js') {
       res.writeHead(200, { 'Content-Type': 'text/javascript' });
@@ -434,7 +438,7 @@ test('同域名代理 New API 页面、资源和会话，模型和网关后台�
   const browse = (path, init) => fetch(gateway + path, init);
   const html = { headers: { Accept: 'text/html' } };
 
-  for (const path of ['/', '/sign-in', '/console', '/dashboard', '/models', '/system-settings/site']) {
+  for (const path of ['/', '/sign-in', '/console', '/dashboard', '/models', '/system-settings/site', '/forbidden']) {
     assert.equal(await (await browse(path, html)).text(), 'New API 后台测试页面');
   }
   const staticJs = await browse('/static/js/index.js');
@@ -462,15 +466,34 @@ test('同域名代理 New API 页面、资源和会话，模型和网关后台�
   assert.equal((await browse('/api/redirect', redirect)).headers.get('location'), '/sign-in?next=%2Fdashboard#login');
   assert.equal((await browse('/api/oauth/fixture', redirect)).headers.get('location'), 'https://identity.example.org/authorize');
 
+  const content = '/v1/tasks/demo/artifacts/video/content';
+  assert.equal((await (await browse(content + '?access=' + encodeURIComponent('测试签名'))).json()).ok, true);
+  assert.equal((await browse(content + '?access=fixture', { method: 'HEAD' })).status, 404);
+
   const count = recorded.length;
   assert.equal((await browse('/models', { headers: { Accept: 'application/json' } })).status, 401);
   assert.equal((await browse('/v1/models', html)).status, 401);
   assert.equal((await browse('/v1/chat/completions', { method: 'POST', headers: session, body: '{}' })).status, 401);
   assert.equal((await browse('/console/mj/image/example', html)).status, 401);
   assert.equal((await browse('/gateway-admin')).status, 404);
+  for (const path of ['/dashboard/billing/usage', '/dashboard/billing/subscription', '/api/v3/contents/generations/tasks',
+    '/api/v1/tasks/demo', '/api/common/v3/get_result_v2', '/api/usage/token/', '/api/log/token', content]) {
+    assert.equal((await browse(path, html)).status, 401, path);
+  }
+  assert.equal((await browse('/api/common/v3/submit_task_v2', { method: 'POST', body: '{}' })).status, 401);
   assert.equal(recorded.length, count);
+  assert.equal((await browse('/api/mj/self')).status, 200);
+  assert.equal((await browse('/dashboard/billing/usage', { headers: { Authorization: 'Bearer sk-test-model' } })).status, 200);
   assert.equal((await (await browse('/models', { headers: { Authorization: 'Bearer sk-test-model' } })).json()).data[0].id, 'test-model');
   assert.equal(recorded.at(-1).path, '/v1/models');
+});
+
+test('仅在开启公开图片转发时按 New API 原生入口读取 Midjourney 图片', async (t) => {
+  const f = await fixture(t, { env: { NEW_API_WEB_PROXY: 'on', NEW_API_PUBLIC_MJ_IMAGES: 'on' } });
+  await fetch(f.origin + '/mj/image/demo').then((response) => response.text());
+  assert.deepEqual(f.upstreamPaths, ['/mj/image/demo']);
+  assert.equal((await fetch(f.origin + '/mj/task/demo/fetch')).status, 401);
+  assert.deepEqual(f.upstreamPaths, ['/mj/image/demo']);
 });
 
 test('New API 网页代理默认关闭', async (t) => {
@@ -478,6 +501,29 @@ test('New API 网页代理默认关闭', async (t) => {
   assert.equal((await fetch(f.origin + '/dashboard', { headers: { Accept: 'text/html' } })).status, 401);
   assert.equal((await fetch(f.origin + '/api/user/login', { method: 'POST' })).status, 401);
   assert.deepEqual(f.upstreamPaths, []);
+});
+
+test('普通转发和网页工具回合按可信代理链传递同一客户端地址', async (t) => {
+  const forged = { Forwarded: 'for=198.51.100.60', 'X-Real-IP': '198.51.100.60',
+    'X-Forwarded-For': '198.51.100.60, 2001:db8::42, 192.0.2.10' };
+  const direct = await fixture(t);
+  const response = await direct.post(paths.chat, input('chat', '直接请求'), { headers: forged });
+  assert.equal(response.status, 200);
+  await response.json();
+  assert.equal(direct.modelCalls[0].headers['x-forwarded-for'], '127.0.0.1');
+  assert.equal(direct.modelCalls[0].headers['x-real-ip'], '127.0.0.1');
+  assert.equal(direct.modelCalls[0].headers.forwarded, undefined);
+
+  const behindProxy = await fixture(t, { env: { GATEWAY_TRUSTED_PROXIES: '::ffff:127.0.0.1/128,192.0.2.0/28' } });
+  for (const toolsList of [[], tools('chat')]) {
+    const forwarded = await behindProxy.post(paths.chat, input('chat', '可信代理请求', { tools: toolsList }), { headers: forged });
+    assert.equal(forwarded.status, 200);
+    await forwarded.json();
+    const { headers } = behindProxy.modelCalls.at(-1);
+    assert.equal(headers['x-forwarded-for'], '2001:db8::42');
+    assert.equal(headers['x-real-ip'], '2001:db8::42');
+    assert.equal(headers.forwarded, undefined);
+  }
 });
 
 test('MCP 默认关闭，启用后校验网关令牌和浏览器来源', async (t) => {
@@ -698,14 +744,14 @@ test('WebSocket 握手在转发前校验实际使用的密钥', async (t) => {
   const upstreamCalls = [];
   const upstream = createServer();
   upstream.on('upgrade', (req, socket) => {
-    upstreamCalls.push(req.headers['sec-websocket-protocol']);
+    upstreamCalls.push({ protocols: req.headers['sec-websocket-protocol'], clientIp: req.headers['x-forwarded-for'] });
     socket.end('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
   });
   upstream.listen(0, '127.0.0.1');
   await once(upstream, 'listening');
   t.after(() => upstream.close());
   const gateway = createGateway(readSettings({
-    NEW_API_BASE_URL: 'http://127.0.0.1:' + upstream.address().port, GATEWAY_API_KEYS: 'sk-alpha',
+    NEW_API_BASE_URL: 'http://127.0.0.1:' + upstream.address().port, GATEWAY_API_KEYS: 'sk-alpha', GATEWAY_TRUSTED_PROXIES: '127.0.0.1',
   }));
   gateway.listen(0, '127.0.0.1');
   await once(gateway, 'listening');
@@ -736,8 +782,8 @@ test('WebSocket 握手在转发前校验实际使用的密钥', async (t) => {
   }), 401);
   assert.deepEqual(upstreamCalls, []);
   const protocols = 'responses, openai-insecure-api-key.sk-alpha';
-  assert.equal(await handshake({ 'Sec-WebSocket-Protocol': protocols }), 101);
-  assert.deepEqual(upstreamCalls, [protocols]);
+  assert.equal(await handshake({ 'Sec-WebSocket-Protocol': protocols, 'X-Forwarded-For': '203.0.113.18' }), 101);
+  assert.deepEqual(upstreamCalls, [{ protocols, clientIp: '203.0.113.18' }]);
 });
 
 test('缺少网关密钥时启动配置报错', () => {
@@ -1052,4 +1098,94 @@ test('独立入口限流与取消传播到搜索渠道', async (t) => {
   await cancelled;
   assert.equal((await f.post('/v1/search', { query: '第二次' })).status, 429);
   assert.equal((await f.post('/v1/search', { query: '其他用户' }, { token: 'sk-beta' })).status, 200);
+});
+
+test('搜索总时限限制连续切换的渠道', async (t) => {
+  const f = await fixture(t, {
+    env: { SEARCH_ORDER: 'tavily,brave,exa', BRAVE_SEARCH_API_KEY: 'brave-test', EXA_API_KEY: 'exa-test',
+      SEARCH_TIMEOUT_MS: '4000', SEARCH_TOTAL_TIMEOUT_MS: '500' },
+    search(_call, count) { return count === 1 ? new Response('', { status: 503 }) : new Promise(() => {}); },
+  });
+  const response = await f.post('/v1/search', { query: '验证总时限' });
+  assert.equal(response.status, 504);
+  assert.match(await response.text(), /搜索超过总时限/);
+  assert.deepEqual(f.searchCalls.map(({ url }) => url.hostname), ['api.tavily.com', 'api.search.brave.com']);
+});
+
+test('联网请求总时限覆盖搜索后的模型续答', async (t) => {
+  const f = await fixture(t, { env: { WEB_REQUEST_TIMEOUT_MS: '500', UPSTREAM_TIMEOUT_MS: '4000' },
+    async model(res, protocol, _body, count) {
+      if (count === 1) return json(res, toolCalls(protocol, [['WebSearch', { query: '公告' }, 'deadline_search']]));
+      await once(res, 'close');
+    } });
+  const response = await f.post(paths.chat, input('chat', '先搜索公告再作答', { tools: tools('chat') }));
+  assert.equal(response.status, 504);
+  assert.match(await response.text(), /联网请求超过总时限/);
+  assert.equal(f.modelCalls.length, 2);
+  assert.equal(f.searchCalls.length, 1);
+});
+
+test('MCP 联网总时限以工具错误返回', async (t) => {
+  const f = await fixture(t, { env: { MCP_ENABLED: 'on', WEB_REQUEST_TIMEOUT_MS: '500' },
+    search() { return new Promise(() => {}); } });
+  const result = await mcpResult(await mcpPost(f, { id: 1, method: 'tools/call',
+    params: { name: 'web_search', arguments: { query: '总时限' } } }, { modern: true }));
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.status, 504);
+});
+
+test('联网 SSE 保活后仍使用各自协议结束或报告续答错误', async (t) => {
+  for (const [protocol, path] of Object.entries(paths)) {
+    const f = await fixture(t, {
+      env: { SSE_HEARTBEAT_MS: '20', SEARCH_CACHE_SECONDS: '0' },
+      search() { return new Promise((resolve) => setTimeout(() => resolve(Response.json({ results: [HIT] })), 65)); },
+      model(res, kind, _body, count) {
+        if (count % 2 === 1) {
+          const name = kind === 'chat' ? 'WebSearch' : 'web_search';
+          return json(res, toolCalls(kind, [[name, { query: '测试保活' }, 'heartbeat']]));
+        }
+        if (count === 2) return json(res, answer(kind, '已完成联网'));
+        return json(res, { error: { message: '续答模拟异常' } }, 503);
+      },
+    });
+    const send = () => f.post(path, input(protocol, '请联网查公告', { tools: tools(protocol), stream: true, max_tokens: 1024 }));
+    const completed = await send();
+    assert.equal(completed.status, 200);
+    assert.match(completed.headers.get('content-type'), /text\/event-stream/);
+    const output = await completed.text();
+    assert.match(output, /^: keep-alive/);
+    assert.match(output, /已完成联网/);
+    assert.match(output, protocol === 'chat' ? /\[DONE\]/ : protocol === 'messages' ? /event: message_stop/ : /event: response.completed/);
+    const failed = await send();
+    assert.equal(failed.status, 200);
+    const error = await failed.text();
+    assert.match(error, /^: keep-alive/);
+    assert.match(error, /New API 续答失败（HTTP 503）/);
+    if (protocol !== 'chat') assert.match(error, /event: error/);
+  }
+});
+
+test('独立接口、模型工具和 MCP 共用每枚密钥的网页操作上限', async (t) => {
+  const f = await fixture(t, {
+    env: { WEB_OPERATIONS_PER_MINUTE: '2', MCP_ENABLED: 'on' },
+    model(res, protocol, body) {
+      const last = body.messages.at(-1);
+      if (last.role === 'tool') {
+        const result = JSON.parse(last.content);
+        return json(res, answer(protocol, result.error ?? '已得到搜索结果'));
+      }
+      return json(res, toolCalls(protocol, [['WebSearch', { query: '共享额度核验' }, 'shared_search']]));
+    },
+  });
+  assert.equal((await f.post('/v1/search', { query: '先从独立接口搜索' })).status, 200);
+  const ask = () => f.post(paths.chat, input('chat', '用对话搜索官网', { tools: tools('chat') }));
+  assert.match(await (await ask()).text(), /已得到搜索结果/);
+  const denied = await mcpResult(await mcpPost(f, { id: 1, method: 'tools/call',
+    params: { name: 'web_fetch', arguments: { url: ARTICLE } } }, { modern: true }));
+  assert.equal(denied.isError, true);
+  assert.equal(denied.structuredContent.status, 429);
+  assert.match(await (await ask()).text(), /网页操作已达到每分钟上限/);
+  assert.equal(f.searchCalls.length, 2);
+  assert.equal(f.pageCalls.length, 0);
+  assert.equal((await f.post('/v1/search', { query: '另一枚密钥' }, { token: 'sk-beta' })).status, 200);
 });

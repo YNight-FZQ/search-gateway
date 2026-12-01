@@ -1,5 +1,6 @@
 import { abortable, responseText } from './io.js';
 import { tokenOwner } from './configuration.js';
+import { minuteLimiter } from './rate-limit.js';
 
 const ACTIONS = ['web_search', 'web_fetch', 'web_crawl', 'web_map'];
 const QUOTA_TTL = 60_000;
@@ -72,10 +73,28 @@ function serpSearchQuota(headers) {
 const quotaHeaders = { brave: braveQuota, serpsearch: serpSearchQuota };
 const quotaId = (provider, key) => provider + ':' + tokenOwner(key);
 
+function timingCounters() {
+  return { attempts: 0, successes: 0, timeouts: 0, lastStatus: null, lastMs: null, lastSuccessAt: null };
+}
+
+function observeTiming(stats, elapsed, status, success) {
+  stats.attempts++;
+  stats.lastMs = elapsed;
+  stats.lastStatus = status;
+  if (success) {
+    stats.successes++;
+    stats.lastSuccessAt = new Date().toISOString();
+  } else if (status === '超时') stats.timeouts++;
+}
+
 export function createUsageService(settings, fetchRequest) {
   const started = new Date().toISOString();
   const usage = new Map();
   const observations = new Map();
+  const upstream = timingCounters();
+  const channelTimings = new Map();
+  const streamFirstEvent = { count: 0, lastMs: null };
+  const limitWeb = minuteLimiter(settings.webRate, '此令牌的网页操作已达到每分钟上限');
   let current;
   function configure({ searchOrder, searchProviders }) {
     const registered = new Set(searchOrder.flatMap((provider) => searchProviders[provider].keys.map((key) => quotaId(provider, key))));
@@ -100,6 +119,7 @@ export function createUsageService(settings, fetchRequest) {
 
   async function track(owner, action, run) {
     if (!owner) return run();
+    limitWeb(owner);
     const counter = forOwner(owner).actions[action];
     counter.calls++;
     try {
@@ -124,6 +144,33 @@ export function createUsageService(settings, fetchRequest) {
     if (!windows?.length) return;
     const id = quotaId(provider, key);
     if (current.registered.has(id)) observations.set(id, { observed_at: new Date().toISOString(), windows });
+  }
+
+  function channelTiming(provider) {
+    if (!channelTimings.has(provider)) channelTimings.set(provider, { ...timingCounters(), quotaErrors: 0, fallbacks: 0 });
+    return channelTimings.get(provider);
+  }
+
+  function observeSearch(provider, elapsed, status) {
+    const stats = channelTiming(provider);
+    observeTiming(stats, elapsed, status, status === '成功' || status === '空结果');
+    if (status === 429 || status === 402) stats.quotaErrors++;
+  }
+
+  function observeFallback(provider) { channelTiming(provider).fallbacks++; }
+
+  function observeUpstream(elapsed, status) {
+    observeTiming(upstream, elapsed, status, typeof status === 'number' && status >= 200 && status < 400);
+  }
+
+  function observeFirstEvent(elapsed) {
+    streamFirstEvent.count++;
+    streamFirstEvent.lastMs = elapsed;
+  }
+
+  function runtimeStatus() {
+    return { startedAt: started, upstream: { ...upstream }, streamFirstEvent: { ...streamFirstEvent },
+      channels: current.searchOrder.map((provider) => ({ provider, ...channelTiming(provider) })) };
   }
 
   async function loadQuotas(config) {
@@ -169,5 +216,5 @@ export function createUsageService(settings, fetchRequest) {
     return { started_at: started, scope: 'gateway_key', tools: structuredClone(actions), channels };
   }
 
-  return { track, attempt, capture, read, configure };
+  return { track, attempt, capture, read, configure, observeSearch, observeFallback, observeUpstream, observeFirstEvent, runtimeStatus };
 }

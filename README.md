@@ -27,6 +27,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 location ~ ^/(v1/|coding/v1/) {
     proxy_pass http://127.0.0.1:8080;
     proxy_http_version 1.1;
+    proxy_set_header X-Forwarded-For $remote_addr;
     proxy_buffering off;
     proxy_read_timeout 900s;
     client_max_body_size 32m;
@@ -38,6 +39,7 @@ location ~ ^/gateway-admin(/|$) {
 
 location / {
     proxy_pass http://127.0.0.1:3000;
+    proxy_set_header X-Forwarded-For $remote_addr;
 }
 ```
 
@@ -56,6 +58,8 @@ node --experimental-sqlite --env-file=.env src/main.js
 | `NEW_API_BASE_URL` | 必填。填写可达的 New API 基础地址，末尾 `/v1` 可省略。 |
 | `NEW_API_WEB_PROXY` | 默认 `off`。设置 `on` 后，网关同域名提供 New API 页面、静态资源和后台接口。 |
 | `NEW_API_PUBLIC_URL` | 同域名模式使用的公开源地址，例如 `https://gateway.example.org`。填写协议、域名和可选端口。 |
+| `NEW_API_PUBLIC_MJ_IMAGES` | 默认 `off`。需要兼容 New API 原生公开图片链接时设为 `on`，同域代理会将 Midjourney 图片读取交给 New API。 |
+| `GATEWAY_TRUSTED_PROXIES` | 前置代理实际连接网关的 IP 或 CIDR，逗号分隔。留空或填 `none` 时按 TCP 直连地址转发客户端 IP。 |
 | `GATEWAY_API_KEYS` | 环境变量配置模式下必填。填写允许访问网关的完整密钥，多个用英文逗号分隔，例如 `sk-user-a,sk-user-b`。后台启用时可从空列表开始添加。 |
 | `GATEWAY_ADMIN_KEY` | 可选。填写独立的管理员密钥以启用 `/gateway-admin`，可用 `openssl rand -hex 32` 生成。 |
 | `GATEWAY_DATA_DIR` | 持久化配置目录。Node.js 直接运行时默认 `.gateway-data`，Compose 使用 `/app/data` 上的 `gateway-data` 数据卷。 |
@@ -67,8 +71,11 @@ node --experimental-sqlite --env-file=.env src/main.js
 | `SEARCH_AUTO` | `intent` 按明显的网页意图补工具。`always` 主动提供。`off` 仅处理已被客户端声明的可识别工具。每种模式都会遵守 HTTP 工具选择和可识别的禁网要求。 |
 | `UPSTREAM_STREAM` | `auto` 跟随客户端，上游明确要求流式时从普通请求切换。`always` 可用于仅支持流式的 New API 模型渠道。 |
 | `UPSTREAM_TIMEOUT_MS`、`SEARCH_TIMEOUT_MS`、`FETCH_TIMEOUT_MS` | 默认分别为 120 秒、6.5 秒每渠道、12 秒每页。网页期限涵盖解析域名、连接、跳转和读正文。 |
+| `SEARCH_TOTAL_TIMEOUT_MS`、`WEB_REQUEST_TIMEOUT_MS` | 默认分别为 20 秒和 120 秒。前者限制一次搜索跨渠道的总时间。后者限制一次联网工具请求，包括模型发起工具和续答的时间。 |
+| `SSE_HEARTBEAT_MS` | 默认 `0`。设置为正数后，流式对话在等待网页工具及续答时按间隔发送 SSE 保活注释，例如 `15000` 毫秒。 |
 | `FETCH_PROVIDER_FALLBACK` | 默认 `off`。设置 `on` 后，符合条件的直接抓取失败可以尝试已启用的 Tavily Extract 或 Exa Contents。 |
 | `SEARCH_CACHE_SECONDS`、`MAX_SEARCH_CALLS`、`DIRECT_REQUESTS_PER_MINUTE` | 默认缓存 300 秒，每个模型或批量请求最多 6 次网页操作，每枚网关密钥每分钟最多 60 次独立请求与 MCP 工具调用。 |
+| `WEB_OPERATIONS_PER_MINUTE` | 默认 60 次，按网关客户端密钥在对话、独立接口和 MCP 之间共享。批量搜索和抓取逐项计数，MCP 站点抓取和站点地图各按一次工具操作计数。 |
 | `MAX_BODY_MB`、`ACCESS_LOG` | 默认 32 MiB（兆字节）。日志记录请求编号、动作、渠道、状态和耗时。`ACCESS_LOG=off` 可关闭访问日志。 |
 
 网关按环境变量或管理后台维护的密钥列表在本地校验请求。使用完整密钥，保留实际的 `sk-` 前缀。常规模型请求、独立工具与 MCP 调用及 WebSocket 握手都需要匹配，缺少或未配置在列表中的密钥返回 `401`。`GET /healthz` 和来源获准的浏览器跨域预检可直接访问。
@@ -84,6 +91,8 @@ node --experimental-sqlite --env-file=.env src/main.js
 3. 输入管理员密钥登录。先在页面编辑渠道、顺序和两类密钥，再点「保存配置」。保存后的配置对新的 HTTP 请求和 WebSocket 握手即时生效。
 
 搜索渠道页可启停和排序 12 个渠道，管理每个渠道的多枚密钥，并单独测试已保存的密钥。网关密钥页可新增、替换、停用和删除客户端密钥，也可分配查看上游额度的权限。客户端密钥用于模型调用时，要与实际 New API 令牌匹配。
+
+搜索渠道页的「运行状态」显示 New API 最近一次响应头耗时、联网对话首个流事件耗时，以及各渠道的超时率、额度错误、切换次数和最近成功时间。统计从进程启动时累计。
 
 后台初次启动时把环境变量里的渠道、密钥和权限导入 SQLite。数据库 `gateway.sqlite` 成为这部分配置的来源。升级时保留 `gateway-data` 数据卷。移除 `GATEWAY_ADMIN_KEY` 可关闭后台入口。数据库保存渠道密钥原值和客户端密钥校验指纹。管理查询只返回脱敏值，浏览器把管理员密钥保留在当前页面内存中，刷新页面后重新登录。
 
@@ -119,7 +128,7 @@ location / {
     proxy_pass http://127.0.0.1:8080;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-For $remote_addr;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $gateway_connection;
     proxy_buffering off;
@@ -129,6 +138,13 @@ location / {
 ```
 
 两个容器加入同一 Docker 网络后，New API 的 3000 端口可仅供内部使用。确认网关能打开页面并完成登录，再移除 New API 的宿主机端口发布和原有公网入口。启用安全会话 Cookie 时，把网关的公网源地址填入 New API 的 `SESSION_COOKIE_TRUSTED_URL`。使用 OAuth（第三方登录）时，把 New API 的站点地址改成网关域名，第三方回调 URL 使用该域名和相应的回调路径。 [Docker 网络说明](https://docs.docker.com/compose/how-tos/networking/) · [New API 登录配置](https://docs.newapi.ai/en/docs/guide/feature-guide/system-settings/settings-auth)
+
+### 让 New API 记录客户端 IP
+
+1. 公网入口直接接收客户端连接时，按上面的 Nginx 示例将 `$remote_addr` 写入 `X-Forwarded-For`。如果 Nginx 前面还有 CDN 或负载均衡器，先用它的可信来源地址配置 Nginx 的真实 IP 模块。 [Nginx 真实 IP 模块](https://nginx.org/en/docs/http/ngx_http_realip_module.html)
+2. 在网关的 `.env` 中，把 `GATEWAY_TRUSTED_PROXIES` 设为网关实际见到的前置代理连接地址。Nginx 和网关都直接在宿主机上跑时，可填实际用到的回环地址。Docker 场景按容器收到的连接地址填写，宿主机通过容器端口连接时可能显示为 Docker 网桥地址。
+3. 在 New API 设置 `TRUSTED_PROXIES`，填 New API 实际见到的网关连接地址。更新环境后重启相应服务。网关会重建 `X-Forwarded-For` 和 `X-Real-IP`，New API 识别这条可信链后会使用客户端地址。 [New API 环境变量](https://docs.newapi.ai/zh/docs/installation/config-maintenance/environment-variables)
+4. 在 New API 的用户设置中开启记录 IP，确保消费日志已启用。从外部网络发一条模型请求，查看新生成的消费日志是否显示客户端的公网出口地址。
 
 ## 搜索渠道与多密钥
 

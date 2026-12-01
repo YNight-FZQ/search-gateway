@@ -78,6 +78,14 @@ input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var
 .panel-heading { padding: 19px 20px; border-bottom: 1px solid var(--line); }
 .panel h2 { font-size: 17px; }
 .panel h3 { font-size: 14px; }
+.runtime-panel { margin-bottom: 17px; }
+.runtime-panel summary { padding: 13px 16px; font-size: 14px; font-weight: 650; cursor: pointer; }
+.runtime-panel .panel-heading { padding-block: 8px 14px; }
+.runtime-table { overflow-x: auto; }
+.runtime-table table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
+.runtime-table th, .runtime-table td { padding: 8px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.runtime-table thead { color: var(--muted); }
+.runtime-since { padding: 10px 12px; }
 .list-header { padding: 16px 13px 13px; align-items: baseline; }
 .list-header h2 { font-size: 14px; white-space: nowrap; }
 .list-header span { font-size: 12px; color: var(--muted); }
