@@ -1,0 +1,411 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { createServer, request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { pipeline } from 'node:stream/promises';
+import { promisify } from 'node:util';
+import { brotliDecompress, gunzip, inflate } from 'node:zlib';
+import { createCodexSearch } from './codex-search.js';
+import { abortable, responseText } from './io.js';
+import { allCalls, continueModel, createExecution, finishReply, searchPlan, totalUsage } from './protocols.js';
+import { directPaths, directResult } from './direct.js';
+import { createPageService } from './pages.js';
+import { createSearchService } from './search.js';
+import { GatewayError } from './settings.js';
+import { writeModelStream } from './stream.js';
+import { upstreamStream } from './upstream-stream.js';
+
+const MODEL_ENDPOINTS = new Map([
+  ['/v1/chat/completions', 'chat'], ['/v1/responses', 'responses'], ['/v1/messages', 'messages'],
+]);
+const ROOT_ALIASES = new Set(['/chat/completions', '/responses', '/responses/compact', '/messages', '/messages/count_tokens', '/models', '/search', '/fetch', '/tools/search', '/tools/fetch', '/alpha/search']);
+const HOP_HEADERS = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
+const unpackBody = { gzip: promisify(gunzip), br: promisify(brotliDecompress), deflate: promisify(inflate) };
+const PENDING_LIMIT = 128;
+const PENDING_TTL = 1_800_000;
+
+function headerSet(headers) {
+  const filtered = { ...headers };
+  const connection = (headers.connection ?? '').toString().toLowerCase().split(',').map((part) => part.trim());
+  for (const name of [...HOP_HEADERS, ...connection]) delete filtered[name];
+  return filtered;
+}
+
+function upstreamUrl(base, path, query = '') {
+  const target = new URL(base);
+  target.pathname = `${base.pathname.replace(/\/$/, '')}${path}`;
+  target.search = query;
+  return target;
+}
+
+function sendJson(res, status, body, headers = {}) {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, { ...headers, 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(payload) });
+  res.end(payload);
+}
+
+function fail(res, protocol, status, message) {
+  const type = status === 401 ? 'authentication_error' : status === 403 ? 'permission_error' :
+    status === 429 ? 'rate_limit_error' : status < 500 ? 'invalid_request_error' : (protocol === 'messages' ? 'api_error' : 'server_error');
+  sendJson(res, status, { ...(protocol === 'messages' ? { type: 'error' } : {}), error: { type, message } });
+}
+
+async function readBody(req, limit) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > limit) {
+      req.resume();
+      throw new GatewayError(413, '请求体超过网关允许的大小');
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, size);
+}
+
+function requestHeaders(req, replacement, decoded = false) {
+  const headers = headerSet(req.headers);
+  delete headers.host;
+  delete headers.expect;
+  if (replacement !== undefined) {
+    headers['content-length'] = String(replacement.length);
+  }
+  if (decoded) delete headers['content-encoding'];
+  return headers;
+}
+
+function proxy(req, res, url, signal, timeout, replacement, decoded = false) {
+  const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
+  return new Promise((resolve, reject) => {
+    const out = send(url, { method: req.method, headers: requestHeaders(req, replacement, decoded), signal }, (incoming) => {
+      const headers = headerSet(incoming.headers);
+      delete headers['x-web-gateway-id'];
+      if (headers['content-type']?.includes('text/event-stream')) headers['x-accel-buffering'] = 'no';
+      res.writeHead(incoming.statusCode, headers);
+      pipeline(incoming, res).then(resolve, reject);
+    });
+    out.on('error', reject);
+    out.setTimeout(timeout, () => out.destroy(new GatewayError(504, '连接 New API 超时')));
+    if (replacement === undefined) req.pipe(out);
+    else out.end(replacement);
+  });
+}
+
+function relayUpgrade(req, socket, head, settings) {
+  if (!req.url?.startsWith('/') || req.headers.upgrade?.toLowerCase() !== 'websocket') return socket.destroy();
+  const path = new URL(`http://gateway.invalid${req.url}`);
+  const targetPath = ROOT_ALIASES.has(path.pathname) ? `/v1${path.pathname}` : path.pathname;
+  const url = upstreamUrl(settings.newApi, targetPath, path.search);
+  const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
+  const failUpgrade = () => socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+  const out = send(url, {
+    method: req.method, headers: { ...requestHeaders(req), connection: 'Upgrade', upgrade: 'websocket' },
+  });
+  socket.on('error', () => out.destroy());
+  out.on('upgrade', (response, peer, firstBytes) => {
+    const headers = [];
+    for (let index = 0; index < response.rawHeaders.length; index += 2) {
+      headers.push(`${response.rawHeaders[index]}: ${response.rawHeaders[index + 1]}`);
+    }
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\n${headers.join('\r\n')}\r\n\r\n`);
+    if (firstBytes.length) socket.write(firstBytes);
+    if (head.length) peer.write(head);
+    socket.on('error', () => peer.destroy());
+    peer.on('error', () => socket.destroy());
+    socket.on('close', () => peer.destroy());
+    peer.on('close', () => socket.destroy());
+    socket.pipe(peer).pipe(socket);
+  });
+  out.on('response', (response) => {
+    const headers = headerSet(response.headers);
+    const lines = Object.entries(headers).flatMap(([name, values]) => [values].flat().map((value) => name + ': ' + value));
+    socket.write('HTTP/1.1 ' + response.statusCode + ' ' + response.statusMessage + '\r\n' + lines.join('\r\n') + '\r\nConnection: close\r\n\r\n');
+    response.on('error', () => socket.destroy());
+    response.pipe(socket);
+  });
+  out.on('error', failUpgrade);
+  socket.on('close', () => out.destroy());
+  out.setTimeout(settings.upstreamTimeout, () => out.destroy());
+  out.end();
+}
+
+function fetchHeaders(response) {
+  const headers = headerSet(Object.fromEntries(response.headers));
+  // fetch 已经解压上游响应。
+  delete headers['content-length'];
+  delete headers['content-encoding'];
+  delete headers['content-type'];
+  delete headers['x-web-gateway-id'];
+  return headers;
+}
+
+function incomingToken(req, protocol) {
+  const bearer = /^Bearer\s+(\S+)$/i.exec(String(req.headers.authorization ?? ''))?.[1];
+  const anth = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
+  return protocol === 'messages' ? (anth || bearer) : protocol ? bearer : (bearer || anth);
+}
+
+function tokenOwner(token) {
+  return token ? createHash('sha256').update(token.replace(/^sk-/, '')).digest('hex') : '';
+}
+
+function retryAsStream(status, payload) {
+  if (![400, 405, 422, 501].includes(status)) return false;
+  let message = payload;
+  try {
+    const data = JSON.parse(payload);
+    message = data?.error?.message ?? data?.message ?? payload;
+  } catch { /* 纯文本错误也可能说明通道只支持流式。 */ }
+  return /only.{0,45}stream|stream.{0,45}(?:required|must be|is mandatory|only supported)|non[- ]?stream.{0,55}(?:not support|not implement|unavailable)|仅支持.{0,10}流式|必须.{0,10}流式|不支持非流式/i.test(String(message).slice(0, 2000));
+}
+
+function withoutSearchBeta(headers) {
+  const beta = headers['anthropic-beta'];
+  if (!beta) return;
+  const remaining = beta.toString().split(',').map((tag) => tag.trim()).filter((tag) => tag && !/^web-(search|fetch)-/.test(tag));
+  if (remaining.length) headers['anthropic-beta'] = remaining.join(',');
+  else delete headers['anthropic-beta'];
+}
+
+export function createGateway(settings, { fetchRequest = fetch, pageTransport } = {}) {
+  const searchService = createSearchService(settings, fetchRequest);
+  const pages = createPageService(settings, { ...pageTransport, extract: searchService.extract });
+  const codexSearch = createCodexSearch(searchService, pages, settings.maxSearchCalls);
+  const quota = new Map();
+  const responsePending = new Map();
+  function pendingKey(owner, responseId) {
+    return JSON.stringify([owner, responseId]);
+  }
+  function applyPending(body, owner) {
+    if (!owner || typeof body.previous_response_id !== 'string') return body;
+    const key = pendingKey(owner, body.previous_response_id);
+    const pending = responsePending.get(key);
+    if (!pending) return body;
+    if (pending.expires <= Date.now()) {
+      responsePending.delete(key);
+      return body;
+    }
+    const input = typeof body.input === 'string' ? [{ role: 'user', content: body.input }] : body.input;
+    if (input != null && !Array.isArray(input)) return body;
+    return { ...body, input: [...pending.outputs, ...(input ?? []).filter((item) =>
+      item?.type !== 'function_call_output' || !pending.outputs.some((output) => output.call_id === item.call_id))] };
+  }
+  function record(id, action, provider, elapsed, status) {
+    if (settings.accessLog) console.log(JSON.stringify({ 请求: id, 操作: action, 渠道: provider ?? null, 耗时毫秒: elapsed, 状态: status }));
+  }
+
+  async function fetchNewApi(url, init, signal) {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(settings.upstreamTimeout)]);
+    try {
+      const response = await abortable(() => fetchRequest(url, { ...init, signal: deadline, redirect: 'manual' }), deadline);
+      return { response, deadline };
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error.name === 'TimeoutError') throw new GatewayError(504, '连接 New API 超时');
+      throw new GatewayError(502, '无法连接 New API');
+    }
+  }
+
+  async function verifySearchToken(req, signal) {
+    const token = incomingToken(req);
+    if (!token) throw new GatewayError(401, '请提供 New API 的访问令牌');
+    const { response, deadline } = await fetchNewApi(upstreamUrl(settings.newApi, '/v1/models'), { headers: { Authorization: 'Bearer ' + token } }, signal);
+    if (!response.ok) await response.body?.cancel();
+    if (response.status === 401 || response.status === 403) throw new GatewayError(response.status, 'New API 拒绝了访问令牌');
+    if (response.status === 429) throw new GatewayError(429, 'New API 令牌验证达到调用限额');
+    if (!response.ok) throw new GatewayError(502, 'New API 令牌验证接口暂不可用');
+    let listing;
+    try { listing = JSON.parse(await responseText(response, 2 * 1024 * 1024, deadline)); }
+    catch (error) {
+      signal.throwIfAborted();
+      if (deadline.aborted) throw new GatewayError(504, '读取 New API 令牌验证结果超时');
+    }
+    if (!Array.isArray(listing?.data) || listing.error) throw new GatewayError(502, 'New API 未返回令牌对应的模型列表');
+    const owner = tokenOwner(token);
+    let window = quota.get(owner);
+    if (!window || window.until <= Date.now()) {
+      window = { count: 0, until: Date.now() + 60_000 };
+      quota.delete(owner);
+      quota.set(owner, window);
+      if (quota.size > 4096) quota.delete(quota.keys().next().value);
+    }
+    if (++window.count > settings.directRate) throw new GatewayError(429, '此令牌的独立网页请求已达到每分钟上限');
+    return owner;
+  }
+
+  async function modelWithSearch(req, res, url, original, plan, owner, signal) {
+    const { protocol } = plan;
+    if (protocol === 'chat' && Number(original.n) > 1) throw new GatewayError(400, '搜索请求每次支持生成一个候选回答');
+    if (protocol === 'responses' && (original.background === true || original.conversation != null)) {
+      throw new GatewayError(400, '网页工具暂不支持 Responses 的后台任务或 conversation 参数，请使用普通 HTTP 对话请求');
+    }
+    const requestId = res.getHeader('x-web-gateway-id');
+    const execution = createExecution(plan, searchService, pages, owner, signal,
+      (provider, elapsed, status) => record(requestId, '搜索尝试', provider, elapsed, status));
+    const usage = Object.create(null);
+    let request = plan.request;
+    let useStream = settings.upstreamStream === 'always' || original.stream === true;
+    for (let turn = 0; turn <= plan.maxCalls + 1; turn++) {
+      let response;
+      let deadline;
+      let upstreamError;
+      for (;;) {
+        const body = { ...request, stream: useStream };
+        if (!useStream && protocol === 'chat') delete body.stream_options;
+        if (protocol === 'responses' && Array.isArray(body.include)) {
+          body.include = body.include.filter((name) => name !== 'web_search_call.action.sources');
+        }
+        const data = Buffer.from(JSON.stringify(body));
+        if (data.length > settings.bodyLimit) throw new GatewayError(413, '加上工具结果后的模型请求超过网关限制');
+        const headers = requestHeaders(req, data, true);
+        headers['content-type'] = 'application/json';
+        headers.accept = useStream ? 'text/event-stream' : 'application/json';
+        delete headers['sec-websocket-protocol'];
+        if (protocol === 'messages') withoutSearchBeta(headers);
+        ({ response, deadline } = await fetchNewApi(url, { method: 'POST', headers, body: data }, signal));
+        if (response.ok) break;
+        try { upstreamError = await responseText(response, 1024 * 1024, deadline); }
+        catch (error) {
+          signal.throwIfAborted();
+          if (deadline.aborted) throw new GatewayError(504, '读取 New API 响应超时');
+          throw error;
+        }
+        if (useStream || !retryAsStream(response.status, upstreamError)) break;
+        useStream = true;
+      }
+      const responseHeaders = fetchHeaders(response);
+      if (!response.ok) {
+        res.writeHead(response.status, { ...responseHeaders, 'Content-Type': response.headers.get('content-type') ?? 'application/json' });
+        res.end(upstreamError);
+        return;
+      }
+      let reply;
+      try {
+        if (response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) {
+          reply = await upstreamStream(protocol, response, settings.bodyLimit, deadline);
+        } else {
+          reply = JSON.parse(await responseText(response, settings.bodyLimit, deadline));
+        }
+      } catch (error) {
+        signal.throwIfAborted();
+        if (deadline.aborted || error.name === 'TimeoutError') throw new GatewayError(504, '读取 New API 响应超时');
+        if (error instanceof GatewayError) throw error;
+        throw new GatewayError(502, 'New API 未返回有效的 JSON 或服务器发送事件');
+      }
+      const expected = { chat: 'choices', messages: 'content', responses: 'output' }[protocol];
+      if (!Array.isArray(reply?.[expected])) throw new GatewayError(502, 'New API 返回了无法识别的模型响应');
+      totalUsage(usage, reply.usage);
+      const all = allCalls(protocol, reply);
+      const calls = all.filter((call) => plan.specs.has(call.name));
+      if (calls.length > 32 || calls.some((call) => typeof call.id !== 'string' || !call.id)) {
+        throw new GatewayError(502, '模型返回了无效的网页工具调用');
+      }
+      if (calls.length && turn > plan.maxCalls) throw new GatewayError(502, '模型在工具调用结束后仍要求重复执行');
+      const interrupted = ['incomplete', 'failed', 'cancelled'].includes(reply.status) ||
+        ['length', 'content_filter'].includes(reply.choices?.[0]?.finish_reason) || reply.stop_reason === 'max_tokens';
+      for (const call of interrupted ? [] : calls) {
+        const started = Date.now();
+        await execution.run(call);
+        const items = call.result.items ?? [call.result];
+        for (const item of items) record(requestId, plan.specs.get(call.name).kind, item.provider, Date.now() - started, item.error ? '失败' : item.cached ? '缓存' : '成功');
+      }
+      if (interrupted || !calls.length || all.length !== calls.length) {
+        // Responses 的上一轮存储在上游。混合回合还需要为被网关隐藏的函数补上结果。
+        if (!interrupted && calls.length && protocol === 'responses' && original.store !== false && typeof reply.id === 'string') {
+          const key = pendingKey(owner, reply.id);
+          responsePending.delete(key);
+          responsePending.set(key, { expires: Date.now() + PENDING_TTL, outputs: calls.map((call) =>
+            ({ type: 'function_call_output', call_id: call.id, output: JSON.stringify(call.result) })) });
+          if (responsePending.size > PENDING_LIMIT) responsePending.delete(responsePending.keys().next().value);
+        }
+        const completed = finishReply(plan, original, reply, execution.events, usage, calls, owner);
+        if (original.stream === true) writeModelStream(res, protocol, original, completed, responseHeaders);
+        else sendJson(res, response.status, completed, responseHeaders);
+        return;
+      }
+      request = continueModel(plan, request, reply, calls, execution);
+    }
+  }
+
+  const server = createServer(async (req, res) => {
+    const requestId = randomUUID();
+    res.setHeader('x-web-gateway-id', requestId);
+    const stop = new AbortController();
+    req.on('aborted', () => stop.abort());
+    res.on('close', () => { if (!res.writableFinished) stop.abort(); });
+    const { signal } = stop;
+    let protocol;
+    try {
+      if (!req.url?.startsWith('/')) throw new GatewayError(400, '请求路径无效');
+      const requestUrl = new URL(`http://gateway.invalid${req.url}`);
+      const path = ROOT_ALIASES.has(requestUrl.pathname) ? `/v1${requestUrl.pathname}` : requestUrl.pathname;
+      if (req.method === 'GET' && path === '/healthz') return sendJson(res, 200, { status: 'ok', providers: settings.searchOrder });
+      const url = upstreamUrl(settings.newApi, path, requestUrl.search);
+      protocol = MODEL_ENDPOINTS.get(path);
+      const direct = directPaths.has(path);
+      if (req.method !== 'POST' || (!protocol && !direct)) {
+        return await proxy(req, res, url, signal, settings.upstreamTimeout);
+      }
+      const raw = await readBody(req, settings.bodyLimit);
+      const encoding = String(req.headers['content-encoding'] ?? 'identity').toLowerCase().trim();
+      let decoded = raw;
+      if (encoding !== 'identity') {
+        if (!Object.hasOwn(unpackBody, encoding)) throw new GatewayError(415, '网关只接受 gzip、br 或 deflate 请求压缩');
+        try { decoded = await unpackBody[encoding](raw, { maxOutputLength: settings.bodyLimit }); }
+        catch (error) {
+          throw new GatewayError(error.code === 'ERR_BUFFER_TOO_LARGE' ? 413 : 400, '请求体无法按声明的格式解压，或解压后超过大小限制');
+        }
+      }
+      let body;
+      try { body = JSON.parse(decoded); } catch { /* 常规模型请求由 New API 返回原始参数错误。 */ }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        if (direct) throw new GatewayError(400, '搜索请求体必须是 JSON 对象');
+        return await proxy(req, res, url, signal, settings.upstreamTimeout, raw);
+      }
+      if (direct) {
+        const owner = await verifySearchToken(req, signal);
+        const started = Date.now();
+        const observed = {};
+        for (const [name, service, method] of [['searchService', searchService, 'search'], ['pages', pages, 'read']]) {
+          observed[name] = { [method]: async (...args) => {
+            const begin = Date.now();
+            try {
+              const value = await service[method](...args);
+              record(requestId, method, value.provider, Date.now() - begin, value.cached ? '缓存' : '成功');
+              return value;
+            } catch (error) { record(requestId, method, null, Date.now() - begin, '失败'); throw error; }
+          } };
+        }
+        const result = await directResult(path, body, { ...observed, codexSearch, owner, signal, maxCalls: settings.maxSearchCalls,
+          observe: (action, provider, elapsed, status) => record(requestId, action, provider, elapsed, status) });
+        if (path === '/v1/alpha/search') record(requestId, '独立搜索与阅读', null, Date.now() - started, '完成');
+        if (typeof result === 'string') {
+          res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
+          return res.end(result);
+        }
+        return sendJson(res, 200, result);
+      }
+      const owner = tokenOwner(incomingToken(req, protocol));
+      const effective = protocol === 'responses' ? applyPending(body, owner) : body;
+      const plan = searchPlan(protocol, effective, settings, owner);
+      if (plan?.active) {
+        if (!owner) throw new GatewayError(401, '请提供 New API 的访问令牌');
+        return await modelWithSearch(req, res, url, body, plan, owner, signal);
+      }
+      const modified = Boolean(plan) || effective !== body;
+      const data = modified ? Buffer.from(JSON.stringify(plan?.request ?? effective)) : raw;
+      if (data.length > settings.bodyLimit) throw new GatewayError(413, '加上工具结果后的模型请求超过网关限制');
+      return await proxy(req, res, url, signal, settings.upstreamTimeout, data, modified);
+    } catch (error) {
+      if (signal.aborted || res.destroyed) return;
+      if (res.headersSent) return res.destroy();
+      const status = error instanceof GatewayError ? error.status : 502;
+      if (status >= 500 && !(error instanceof GatewayError)) console.error('网关处理请求失败', error.code ?? error.name);
+      return fail(res, protocol, status, error instanceof GatewayError ? error.message : '网关请求处理失败');
+    }
+  });
+  server.on('upgrade', (req, socket, head) => {
+    try { relayUpgrade(req, socket, head, settings); } catch { socket.destroy(); }
+  });
+  return server;
+}
