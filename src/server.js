@@ -1,23 +1,28 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { brotliDecompress, gunzip, inflate } from 'node:zlib';
+import { createAdminHandler, isAdminPath } from './admin.js';
 import { createCodexSearch } from './codex-search.js';
+import { materializeConfiguration, tokenOwner } from './configuration.js';
 import { abortable, responseText } from './io.js';
+import { MCP_PATH, serveMcp } from './mcp.js';
 import { allCalls, continueModel, createExecution, finishReply, searchPlan, totalUsage } from './protocols.js';
 import { directPaths, directResult } from './direct.js';
 import { createPageService } from './pages.js';
 import { createSearchService } from './search.js';
 import { GatewayError } from './settings.js';
+import { createSiteService } from './sites.js';
 import { writeModelStream } from './stream.js';
 import { upstreamStream } from './upstream-stream.js';
+import { createUsageService } from './usage.js';
 
 const MODEL_ENDPOINTS = new Map([
   ['/v1/chat/completions', 'chat'], ['/v1/responses', 'responses'], ['/v1/messages', 'messages'],
 ]);
-const ROOT_ALIASES = new Set(['/chat/completions', '/responses', '/responses/compact', '/messages', '/messages/count_tokens', '/models', '/search', '/fetch', '/tools/search', '/tools/fetch', '/alpha/search']);
+const ROOT_ALIASES = new Set(['/chat/completions', '/responses', '/responses/compact', '/messages', '/messages/count_tokens', '/models', '/search', '/fetch', '/tools/search', '/tools/fetch', '/alpha/search', '/mcp']);
 const HOP_HEADERS = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
 const unpackBody = { gzip: promisify(gunzip), br: promisify(brotliDecompress), deflate: promisify(inflate) };
 const PENDING_LIMIT = 128;
@@ -154,6 +159,7 @@ function incomingToken(req, url, upgrade) {
   const headers = headerSet(req.headers);
   const apiKey = typeof headers['x-api-key'] === 'string' ? headers['x-api-key'].trim() : '';
   let token = authorizationKey(headers.authorization);
+  if (url.pathname === MCP_PATH) return /^Bearer\s+\S+$/i.test(String(headers.authorization ?? '').trim()) ? token : '';
   if (directPaths.has(url.pathname)) return token || apiKey;
 
   // 转发请求沿用 New API 的凭证优先顺序，校验它实际使用的密钥。
@@ -171,10 +177,6 @@ function incomingToken(req, url, upgrade) {
   }
   if (!token || token === 'midjourney-proxy') token = authorizationKey(headers['mj-api-secret']);
   return token;
-}
-
-function tokenOwner(token) {
-  return token ? createHash('sha256').update(token).digest('hex') : '';
 }
 
 function retryAsStream(status, payload) {
@@ -195,13 +197,31 @@ function withoutSearchBeta(headers) {
   else delete headers['anthropic-beta'];
 }
 
-export function createGateway(settings, { fetchRequest = fetch, pageTransport } = {}) {
-  const searchService = createSearchService(settings, fetchRequest);
-  const pages = createPageService(settings, { ...pageTransport, extract: searchService.extract });
+export function createGateway(settings, { fetchRequest = fetch, pageTransport, configurationStore } = {}) {
+  let routing = configurationStore ? materializeConfiguration(configurationStore.read().data, settings.adminKey) : {
+    searchProviders: settings.searchProviders, searchOrder: settings.searchOrder,
+    allowedOwners: new Set(settings.gatewayApiKeys.map(tokenOwner)),
+    usageAdminOwners: new Set((settings.mcpUsageAdminKeys ?? []).map(tokenOwner)),
+  };
+  const runtime = { ...settings, ...routing };
+  const usage = createUsageService(runtime, fetchRequest);
+  const searchBackend = createSearchService(runtime, fetchRequest, usage);
+  const pageBackend = createPageService(settings, { ...pageTransport, extract: searchBackend.extract });
+  const searchService = { search: (query, options, signal) =>
+    usage.track(options?.owner, 'web_search', () => searchBackend.search(query, options, signal)) };
+  const pages = { read: (url, options, signal) => usage.track(options?.owner, 'web_fetch', () => pageBackend.read(url, options, signal)) };
+  const sites = createSiteService(settings, pageBackend.siteDocument);
   const codexSearch = createCodexSearch(searchService, pages, settings.maxSearchCalls);
-  const allowedOwners = new Set(settings.gatewayApiKeys.map(tokenOwner));
   const quota = new Map();
   const responsePending = new Map();
+  const admin = settings.adminKey && configurationStore ? createAdminHandler({
+    adminKey: settings.adminKey, store: configurationStore, searchBackend, usage, sendJson, readBody,
+    applyRouting(next) {
+      searchBackend.configure(next);
+      usage.configure(next);
+      routing = next;
+    },
+  }) : null;
   function pendingKey(owner, responseId) {
     return JSON.stringify([owner, responseId]);
   }
@@ -237,7 +257,7 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport } 
 
   function authorizedOwner(req, url, upgrade = false) {
     const owner = tokenOwner(incomingToken(req, url, upgrade));
-    return allowedOwners.has(owner) ? owner : '';
+    return routing.allowedOwners.has(owner) ? owner : '';
   }
 
   function limitDirectRequests(owner) {
@@ -356,7 +376,22 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport } 
     try {
       const requestUrl = gatewayUrl(req);
       const path = requestUrl.pathname;
-      if (req.method === 'GET' && path === '/healthz') return sendJson(res, 200, { status: 'ok', providers: settings.searchOrder });
+      if (isAdminPath(path)) {
+        if (!admin) throw new GatewayError(404, '管理后台尚未启用');
+        return await admin(req, res, path, signal);
+      }
+      if (req.method === 'GET' && path === '/healthz') return sendJson(res, 200, { status: 'ok', providers: routing.searchOrder });
+      if (path === MCP_PATH) {
+        if (!settings.mcpEnabled) throw new GatewayError(404, '网关尚未启用 MCP');
+        const owner = authorizedOwner(req, requestUrl);
+        return await serveMcp(req, res, {
+          allowedOrigins: settings.mcpAllowedOrigins,
+          owner, signal, searchService, pages, sites, usage,
+          maxCalls: settings.maxSearchCalls, showQuotas: routing.usageAdminOwners.has(owner),
+          limit: limitDirectRequests,
+          observe: (action, provider, elapsed, status) => record(requestId, action, provider, elapsed, status),
+        });
+      }
       const url = upstreamUrl(settings.newApi, path, requestUrl.search);
       if (req.method === 'OPTIONS' && req.headers.origin && req.headers['access-control-request-method']) {
         return await proxy(req, res, url, signal, settings.upstreamTimeout);
@@ -408,7 +443,9 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport } 
         return sendJson(res, 200, result);
       }
       const effective = protocol === 'responses' ? applyPending(body, owner) : body;
-      const plan = searchPlan(protocol, effective, settings, owner);
+      const plan = searchPlan(protocol, effective, {
+        autoSearch: settings.autoSearch, maxSearchCalls: settings.maxSearchCalls, searchOrder: routing.searchOrder,
+      }, owner);
       if (plan?.active) {
         return await modelWithSearch(req, res, url, body, plan, owner, signal);
       }
@@ -428,6 +465,7 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport } 
     try {
       if (req.headers.upgrade?.toLowerCase() !== 'websocket') return socket.destroy();
       const url = gatewayUrl(req);
+      if (url.pathname === MCP_PATH || isAdminPath(url.pathname)) return socket.destroy();
       if (!authorizedOwner(req, url, true)) {
         return socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       }

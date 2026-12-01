@@ -13,7 +13,8 @@ import { abortable } from './io.js';
 import { GatewayError } from './settings.js';
 
 const MAX_BYTES = 2 * 1024 * 1024;
-const MAX_CHARS = 32_000;
+export const MAX_PAGE_CHARS = 32_000;
+export const PAGE_USER_AGENT = 'SearchGateway/1.0';
 const markdown = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' });
 
 export function publicAddress(address) {
@@ -90,7 +91,7 @@ function requestPage(url, address, signal, options) {
       method: 'GET', signal, agent: false, autoSelectFamily: false,
       // 固定使用已经验证的地址，HTTPS 仍用原域名校验证书。
       lookup: (_host, options, done) => options.all ? done(null, [address]) : done(null, address.address, address.family),
-      headers: { 'user-agent': 'SearchGateway/1.0', accept: 'text/html,text/markdown,text/plain,application/xhtml+xml', 'accept-encoding': 'identity',
+      headers: { 'user-agent': PAGE_USER_AGENT, accept: options.accept ?? 'text/html,text/markdown,text/plain,application/xhtml+xml', 'accept-encoding': 'identity',
         ...(options.useCache === false ? { 'cache-control': 'no-cache', pragma: 'no-cache' } : {}) },
     }, (response) => {
       // 请求被取消时，消息流可能先于正文读取器收到错误。
@@ -102,8 +103,8 @@ function requestPage(url, address, signal, options) {
   });
 }
 
-async function readText(response, signal) {
-  const encoding = (response.headers['content-encoding'] ?? 'identity').toLowerCase();
+async function readText(response, signal, defaultEncoding = 'identity') {
+  const encoding = (response.headers['content-encoding'] ?? defaultEncoding).toLowerCase();
   const decoders = { gzip: createGunzip, br: createBrotliDecompress, deflate: createInflate };
   if (encoding !== 'identity' && !Object.hasOwn(decoders, encoding)) throw new GatewayError(415, '网页的压缩格式暂不支持');
   if (Number(response.headers['content-length']) > MAX_BYTES) throw new GatewayError(413, '网页超过大小限制');
@@ -143,14 +144,15 @@ async function readText(response, signal) {
 }
 
 const TEXT_MIMES = ['text/plain', 'text/markdown', 'text/x-markdown', 'text/csv'];
-const HTML_MIMES = ['text/html', 'application/xhtml+xml'];
+export const HTML_MIMES = ['text/html', 'application/xhtml+xml'];
+export const PAGE_MIMES = [...HTML_MIMES, ...TEXT_MIMES];
 
-export function parsePage(raw, mime, finalUrl, format = 'markdown') {
+export function parsePage(raw, mime, finalUrl, format = 'markdown', parsedDocument) {
   if (!HTML_MIMES.includes(mime)) {
     if (!TEXT_MIMES.includes(mime)) throw new GatewayError(415, '这个网页格式暂不支持正文提取');
     return { title: finalUrl.hostname, content: raw.trim(), format: mime.includes('markdown') ? 'markdown' : 'text', links: [] };
   }
-  const { document } = parseHTML(raw);
+  const document = parsedDocument ?? parseHTML(raw).document;
   const title = document.querySelector('title')?.textContent.trim() || finalUrl.hostname;
   for (const el of document.querySelectorAll('script,style,noscript,template,iframe,svg,nav,footer,[hidden],[aria-hidden="true"]')) el.remove();
   const root = document.querySelector('article') ?? document.querySelector('main') ?? (document.body?.childNodes.length ? document.body : document.documentElement);
@@ -179,9 +181,51 @@ export function createPageService(settings, { resolver = lookup, request = reque
   const cache = new Map();
   const cacheKey = (url, options) => JSON.stringify([options.owner, url.href, domainList(options.allow), domainList(options.block), options.format ?? 'markdown']);
   const limitPage = (page, maxChars) => {
-    const limit = Number.isInteger(maxChars) ? Math.min(MAX_CHARS, Math.max(1, maxChars)) : MAX_CHARS;
+    const limit = Number.isInteger(maxChars) ? Math.min(MAX_PAGE_CHARS, Math.max(1, maxChars)) : MAX_PAGE_CHARS;
     return { ...page, content: page.content.slice(0, limit).replace(/[\uD800-\uDBFF]$/, ''), truncated: page.truncated || page.content.length > limit };
   };
+
+  async function fetchDocument(state, options, signal, decode) {
+    for (let hop = 0; ; hop++) {
+      const { current } = state;
+      state.verified = false;
+      options.checkTarget?.(current);
+      const addresses = await resolvePublic(current, signal, resolver);
+      state.verified = true;
+      let response;
+      for (const address of addresses) {
+        try {
+          response = await abortable(() => request(current, address, signal, options), signal);
+          break;
+        } catch (error) {
+          signal.throwIfAborted();
+          if (address === addresses.at(-1)) throw error;
+        }
+      }
+      try {
+        if (![301, 302, 303, 307, 308].includes(response.statusCode)) return await decode(response, current);
+        state.verified = false;
+        if (hop >= 4 || !response.headers.location) throw new GatewayError(422, '网页重定向过多或缺少目标', 'url_not_accessible');
+        let next;
+        try { next = new URL(response.headers.location, current); }
+        catch { throw new GatewayError(422, '网页服务器返回了无效的跳转地址', 'url_not_accessible'); }
+        state.current = publicTarget(next.href, options);
+      } finally { response.destroy(); }
+    }
+  }
+
+  async function siteDocument(input, options, signal) {
+    const state = { current: publicTarget(input, options), verified: false };
+    return fetchDocument(state, options, signal, async (response, url) => {
+      const status = response.statusCode;
+      const mime = (response.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+      const encoding = options.gzipFile && ['application/gzip', 'application/x-gzip'].includes(mime) ? 'gzip' : 'identity';
+      const text = status >= 200 && status < 300 && (!options.accepts || options.accepts.includes(mime))
+        ? await abortable(() => readText(response, signal, encoding), signal) : null;
+      return { url, status, mime, text };
+    });
+  }
+
   async function read(input, options = {}, signal = new AbortController().signal) {
     signal.throwIfAborted();
     const original = publicTarget(input, options);
@@ -195,51 +239,28 @@ export function createPageService(settings, { resolver = lookup, request = reque
     const timeout = Number.isFinite(options.timeout) && options.timeout > 0
       ? Math.min(settings.pageTimeout, Math.max(1, Math.floor(options.timeout * 1000))) : settings.pageTimeout;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
-    let current = original;
+    const state = { current: original, verified: false };
     let parsed;
     let provider = 'direct';
     let finalUrl;
-    let verified = false;
     try {
-      for (let hop = 0; ; hop++) {
-        verified = false;
-        const addresses = await resolvePublic(current, deadline, resolver);
-        verified = true;
-        let response;
-        for (const address of addresses) {
-          try {
-            response = await abortable(() => request(current, address, deadline, options), deadline);
-            break;
-          } catch (error) {
-            deadline.throwIfAborted();
-            if (address === addresses.at(-1)) throw error;
-          }
-          if (response.statusCode === 401 || response.statusCode === 403) {
-            verified = false;
-            throw new GatewayError(422, '目标网页要求登录、授权或拒绝访问', 'url_not_accessible');
-          }
+      const page = await fetchDocument(state, options, deadline, async (response, current) => {
+        if (response.statusCode === 401 || response.statusCode === 403) {
+          state.verified = false;
+          throw new GatewayError(422, '目标网页要求登录、授权或拒绝访问', 'url_not_accessible');
         }
-        try {
-          if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
-            verified = false;
-            if (hop >= 4 || !response.headers.location) throw new GatewayError(422, '网页重定向过多或缺少目标', 'url_not_accessible');
-            let next;
-            try { next = new URL(response.headers.location, current); }
-            catch { throw new GatewayError(422, '网页服务器返回了无效的跳转地址', 'url_not_accessible'); }
-            current = publicTarget(next.href, options);
-            continue;
-          }
-          if (response.statusCode === 429) throw new GatewayError(429, '目标网页限制了访问频率');
-          if (response.statusCode < 200 || response.statusCode >= 300) throw new GatewayError(422, '网页服务器返回 HTTP ' + response.statusCode, 'url_not_accessible');
-          const mime = (response.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
-          if (![...HTML_MIMES, ...TEXT_MIMES].includes(mime)) throw new GatewayError(415, '这个网页格式暂不支持正文提取');
-          parsed = parsePage(await abortable(() => readText(response, deadline), deadline), mime, current, options.format);
-          if (!parsed.content) throw new GatewayError(422, '页面没有可提取的正文', 'url_not_accessible');
-          finalUrl = current.href;
-          break;
-        } finally { response.destroy(); }
-      }
+        if (response.statusCode === 429) throw new GatewayError(429, '目标网页限制了访问频率');
+        if (response.statusCode < 200 || response.statusCode >= 300) throw new GatewayError(422, '网页服务器返回 HTTP ' + response.statusCode, 'url_not_accessible');
+        const mime = (response.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+        if (!PAGE_MIMES.includes(mime)) throw new GatewayError(415, '这个网页格式暂不支持正文提取');
+        const result = parsePage(await abortable(() => readText(response, deadline), deadline), mime, current, options.format);
+        if (!result.content) throw new GatewayError(422, '页面没有可提取的正文', 'url_not_accessible');
+        return { result, url: current.href };
+      });
+      parsed = page.result;
+      finalUrl = page.url;
     } catch (error) {
+      const { current, verified } = state;
       signal.throwIfAborted();
       if (deadline.aborted) throw new GatewayError(504, '读取网页正文超时', 'url_not_accessible');
       if ([400, 403, 413, 415, 429].includes(error.status)) throw error;
@@ -247,7 +268,7 @@ export function createPageService(settings, { resolver = lookup, request = reque
         !options.allow?.length && !options.block?.length && (!options.format || options.format === 'markdown')) {
         // 只有直接抓取已验证地址，且调用者没有要求限制跳转或绕过缓存时，才委托配置的提取服务。
         try {
-          const result = await extract(current.href, deadline);
+          const result = await extract(current.href, deadline, options.owner);
           if (result) {
             parsed = { title: result.title || current.hostname, content: result.content, format: result.format,
               links: [], truncated: result.truncated };
@@ -262,12 +283,12 @@ export function createPageService(settings, { resolver = lookup, request = reque
       if (!parsed?.content) throw error instanceof GatewayError ? error : new GatewayError(502, '无法读取网页正文', 'url_not_accessible');
     }
     const page = limitPage({ truncated: false, ...parsed, url: original.href, final_url: finalUrl ?? null,
-      provider, cached: false, retrieved_at: new Date().toISOString() }, MAX_CHARS);
+      provider, cached: false, retrieved_at: new Date().toISOString() }, MAX_PAGE_CHARS);
     if (settings.searchCacheMs) {
       cache.set(key, { page, expires: Date.now() + settings.searchCacheMs });
       if (cache.size > 256) cache.delete(cache.keys().next().value);
     }
     return limitPage(page, options.maxChars);
   }
-  return { read };
+  return { read, siteDocument };
 }

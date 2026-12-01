@@ -13,6 +13,10 @@ const SNIPPET = '检索摘要只说发布日期将在公告正文中说明';
 const HIT = { title: '系统公告', url: ARTICLE, content: SNIPPET };
 const valid = new Set(['sk-alpha', 'sk-beta']);
 const paths = { chat: '/v1/chat/completions', responses: '/v1/responses', messages: '/v1/messages' };
+const MCP_CLIENT = { name: 'gateway-test', version: '1.0.0' };
+const MCP_LEGACY_VERSION = '2025-11-25';
+const MCP_MODERN_VERSION = '2026-07-28';
+const MCP_TOOLS = ['web_search', 'web_fetch', 'web_crawl', 'web_map', 'web_usage'];
 
 function json(res, value, status = 200) {
   res.writeHead(status, { 'content-type': 'application/json' });
@@ -61,6 +65,7 @@ async function fixture(t, overrides = {}) {
     }
   });
   const site = await local(t, (req, res) => {
+    if (overrides.site?.(req, res)) return;
     if (req.url === '/hang') {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.write('只发出一部分');
@@ -133,6 +138,33 @@ async function fixture(t, overrides = {}) {
     return fetch(origin + path, { method: 'POST', body: data, headers, signal: options.signal });
   }
   return { origin, upstreamPaths, modelCalls, searchCalls, pageCalls, post };
+}
+
+function mcpPost(f, message, { token = 'sk-alpha', path = '/v1/mcp', headers = {}, modern = false } = {}) {
+  const requestHeaders = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...headers };
+  if (token) requestHeaders.Authorization = 'Bearer ' + token;
+  if (modern) {
+    requestHeaders['MCP-Protocol-Version'] = MCP_MODERN_VERSION;
+    requestHeaders['Mcp-Method'] = message.method;
+    if (message.method === 'tools/call') requestHeaders['Mcp-Name'] = message.params.name;
+    message = { ...message, params: { ...message.params, _meta: {
+      'io.modelcontextprotocol/protocolVersion': MCP_MODERN_VERSION,
+      'io.modelcontextprotocol/clientInfo': MCP_CLIENT,
+      'io.modelcontextprotocol/clientCapabilities': {},
+    } } };
+  }
+  return fetch(f.origin + path, { method: 'POST', headers: requestHeaders, body: JSON.stringify({ jsonrpc: '2.0', ...message }) });
+}
+
+async function mcpResult(response) {
+  assert.equal(response.status, 200);
+  const body = await response.text();
+  const data = response.headers.get('content-type').includes('text/event-stream')
+    ? body.split('\n').filter((line) => /^data:\s*\{/.test(line)).at(-1).slice(5)
+    : body;
+  const message = JSON.parse(data);
+  assert.equal(message.error, undefined, JSON.stringify(message.error));
+  return message.result;
 }
 
 function tools(protocol) {
@@ -352,6 +384,220 @@ test('普通转发和网页工具回合统一校验网关密钥', async (t) => {
   const upstreamRejected = await f.post(paths.chat, input('chat', '你好'), { token: 'web-only' });
   assert.equal(upstreamRejected.status, 401);
   assert.equal((await upstreamRejected.json()).error.message, '无效令牌');
+});
+
+test('MCP 默认关闭，启用后校验网关令牌和浏览器来源', async (t) => {
+  const defaults = await fixture(t);
+  const list = { id: 1, method: 'tools/list' };
+  assert.equal((await mcpPost(defaults, list)).status, 404);
+  assert.deepEqual(defaults.upstreamPaths, []);
+
+  const origin = 'https://client.example.org';
+  const enabled = await fixture(t, { env: { MCP_ENABLED: 'on', MCP_ALLOWED_ORIGINS: origin + '/' } });
+  const unauthorized = await mcpPost(enabled, list, { token: null });
+  assert.equal(unauthorized.status, 401);
+  assert.match(unauthorized.headers.get('www-authenticate'), /^Bearer/);
+  assert.equal((await mcpPost(enabled, list, { token: 'sk-outside' })).status, 401);
+  assert.equal((await mcpPost(enabled, list, { token: null, path: '/mcp?key=sk-alpha' })).status, 401);
+  assert.equal((await mcpPost(enabled, list, { headers: { Origin: 'https://outside.example.org' } })).status, 403);
+
+  const preflight = await fetch(enabled.origin + '/v1/mcp', {
+    method: 'OPTIONS', headers: { Origin: origin, 'Access-Control-Request-Method': 'POST' },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), origin);
+  assert.match(preflight.headers.get('access-control-allow-headers'), /Authorization/);
+  const names = await mcpPost(enabled, list, { path: '/mcp', headers: { Origin: origin } });
+  assert.equal(names.headers.get('access-control-allow-origin'), origin);
+  assert.deepEqual((await mcpResult(names)).tools.map(({ name }) => name), MCP_TOOLS);
+  assert.deepEqual(enabled.upstreamPaths, []);
+});
+
+test('MCP 完成旧版握手，使用同一搜索密钥池和网页正文服务', async (t) => {
+  const f = await fixture(t, {
+    env: { MCP_ENABLED: 'on', TAVILY_API_KEY: '', TAVILY_API_KEYS: 'test-a,test-b' },
+    search: (call, count) => count === 1 ? new Response(null, { status: 432 }) : Response.json({ results: [HIT] }),
+  });
+  const init = await mcpPost(f, { id: 1, method: 'initialize', params: {
+    protocolVersion: MCP_LEGACY_VERSION, capabilities: {}, clientInfo: MCP_CLIENT,
+  } });
+  assert.equal(init.headers.get('mcp-session-id'), null);
+  const info = await mcpResult(init);
+  assert.equal(info.protocolVersion, MCP_LEGACY_VERSION);
+  assert.equal(info.serverInfo.name, 'search-gateway');
+  assert.ok(info.capabilities.tools);
+  assert.equal((await mcpPost(f, { method: 'notifications/initialized' })).status, 202);
+
+  const { tools: availableTools } = await mcpResult(await mcpPost(f, { id: 2, method: 'tools/list' }));
+  assert.deepEqual(availableTools.map(({ name }) => name), MCP_TOOLS);
+  assert.deepEqual(availableTools[0].inputSchema.required, ['query']);
+  assert.deepEqual(availableTools[1].inputSchema.oneOf, [{ required: ['url'] }, { required: ['urls'] }]);
+  const query = { query: '查找系统公告', max_results: 2 };
+  const search = await mcpResult(await mcpPost(f, { id: 3, method: 'tools/call', params: { name: 'web_search', arguments: query } }));
+  assert.equal(search.structuredContent.provider, 'tavily');
+  assert.equal(search.structuredContent.results[0].url, ARTICLE);
+  assert.deepEqual(JSON.parse(search.content[0].text), search.structuredContent);
+  assert.deepEqual(f.searchCalls.map(({ init }) => new Headers(init.headers).get('authorization')), ['Bearer test-a', 'Bearer test-b']);
+
+  const cached = await (await f.post('/v1/search', query)).json();
+  assert.equal(cached.cached, true);
+  assert.equal(f.searchCalls.length, 2);
+  const page = await mcpResult(await mcpPost(f, { id: 4, method: 'tools/call', params: { name: 'web_fetch', arguments: { url: ARTICLE } } }));
+  assert.match(page.structuredContent.content, new RegExp(FACT));
+  assert.deepEqual(f.pageCalls, [ARTICLE]);
+  assert.deepEqual(f.upstreamPaths, []);
+});
+
+test('MCP 新版请求遵守网页地址限制及共享的独立调用频率上限', async (t) => {
+  const f = await fixture(t, { env: { MCP_ENABLED: 'on', DIRECT_REQUESTS_PER_MINUTE: '2' } });
+  const list = await mcpResult(await mcpPost(f, { id: 1, method: 'tools/list' }, { modern: true }));
+  assert.deepEqual(list.tools.map(({ name }) => name), MCP_TOOLS);
+
+  const restricted = await mcpResult(await mcpPost(f, { id: 2, method: 'tools/call', params: {
+    name: 'web_fetch', arguments: { url: 'http://127.0.0.1/private' },
+  } }, { modern: true }));
+  assert.equal(restricted.isError, true);
+  assert.equal(restricted.structuredContent.status, 403);
+  assert.equal((await f.post('/v1/search', { query: '查找公告' })).status, 200);
+
+  const limited = await mcpResult(await mcpPost(f, { id: 3, method: 'tools/call', params: {
+    name: 'web_search', arguments: { query: '另一条搜索' },
+  } }, { modern: true }));
+  assert.equal(limited.isError, true);
+  assert.equal(limited.structuredContent.status, 429);
+  assert.equal(f.searchCalls.length, 1);
+  assert.deepEqual(f.pageCalls, []);
+  assert.deepEqual(f.upstreamPaths, []);
+});
+
+test('只配置搜索渠道时，MCP 也能批量取页、抓取站点、列出站点地图和查询用量', async (t) => {
+  const siteOrigin = 'https://news.example.org';
+  const f = await fixture(t, {
+    env: { MCP_ENABLED: 'on', SEARCH_ORDER: 'searxng', SEARXNG_URL: 'https://search.example.org' },
+    site(req, res) {
+      switch (req.url) {
+        case '/robots.txt':
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end('User-agent: SearchGateway\nDisallow: /blocked\nSitemap: ' + siteOrigin + '/site-index.xml');
+          return true;
+        case '/site-index.xml':
+          res.writeHead(200, { 'Content-Type': 'application/xml' });
+          res.end(`<sitemapindex><sitemap><loc>${siteOrigin}/listed.xml.gz</loc></sitemap></sitemapindex>`);
+          return true;
+        case '/sitemap.xml':
+          res.writeHead(404);
+          res.end();
+          return true;
+        case '/listed.xml.gz':
+          res.writeHead(200, { 'Content-Type': 'application/gzip' });
+          res.end(gzipSync(`<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+            <url><loc>${siteOrigin}/only-in-sitemap</loc></url><url><loc>${siteOrigin}/blocked</loc></url>
+            <url><loc>https://elsewhere.example.org/outside</loc></url></urlset>`));
+          return true;
+        case '/release':
+          res.writeHead(200, { 'Content-Type': 'text/html' });
+          res.end(`<html><body><nav><a href="/menu">栏目</a></nav><main><p>${FACT}</p>
+            <a href="/move">跳转</a><a href="/blocked">禁止抓取</a>
+            <a href="https://elsewhere.example.org/outside">站外</a></main></body></html>`);
+          return true;
+        case '/move':
+          res.writeHead(302, { Location: '/blocked' });
+          res.end();
+          return true;
+        default:
+          return false;
+      }
+    },
+  });
+  let id = 0;
+  const call = async (name, args) => (await mcpResult(await mcpPost(f, {
+    id: ++id, method: 'tools/call', params: { name, arguments: args },
+  }, { modern: true }))).structuredContent;
+
+  const search = await call('web_search', { query: '站点公告' });
+  assert.equal(search.provider, 'searxng');
+  assert.equal(f.searchCalls[0].url.hostname, 'search.example.org');
+  assert.equal((await (await f.post('/v1/search', { query: '站点公告' })).json()).cached, true);
+
+  const batch = await call('web_fetch', { urls: [ARTICLE, siteOrigin + '/unavailable'], format: 'text' });
+  assert.match(batch.results[0].content, new RegExp(FACT));
+  assert.equal(batch.results[1].status, 422);
+  const invalid = await mcpPost(f, { id: ++id, method: 'tools/call', params: {
+    name: 'web_fetch', arguments: { url: ARTICLE, urls: [ARTICLE] },
+  } }, { modern: true });
+  assert.match(await invalid.text(), /请提供 url 或 urls 中的一项/);
+
+  const crawl = await call('web_crawl', { url: ARTICLE, max_pages: 3, max_depth: 1 });
+  assert.equal(crawl.pages_visited, 3);
+  assert.deepEqual(crawl.results.map(({ url }) => url), [ARTICLE, siteOrigin + '/menu']);
+  assert.match(crawl.results[0].content, new RegExp(FACT));
+  assert.equal(crawl.errors[0].status, 403);
+
+  const map = await call('web_map', { url: ARTICLE, max_pages: 1 });
+  assert.ok(map.urls.includes(siteOrigin + '/only-in-sitemap'));
+  assert.ok(map.urls.includes(siteOrigin + '/menu'));
+  assert.ok(map.urls.every((url) => url.startsWith(siteOrigin + '/') && !url.endsWith('/blocked')));
+  assert.ok(f.pageCalls.includes(siteOrigin + '/listed.xml.gz'));
+  assert.ok(f.pageCalls.every((url) => url.startsWith(siteOrigin + '/') && !url.endsWith('/blocked')));
+
+  const usage = await call('web_usage', {});
+  assert.deepEqual(usage.tools.web_search, { calls: 2, succeeded: 2, failed: 0, cache_hits: 1 });
+  assert.deepEqual(usage.tools.web_fetch, { calls: 2, succeeded: 1, failed: 1, cache_hits: 0 });
+  assert.equal(usage.tools.web_crawl.succeeded, 1);
+  assert.equal(usage.tools.web_map.succeeded, 1);
+  assert.deepEqual(usage.channels, [{ provider: 'searxng', upstream_requests: 1 }]);
+  assert.deepEqual(f.upstreamPaths, []);
+});
+
+test('MCP 用量隔离调用者，管理员查询真实额度并复用短期快照', async (t) => {
+  const f = await fixture(t, {
+    env: {
+      MCP_ENABLED: 'on', MCP_USAGE_ADMIN_KEYS: 'sk-beta', SEARCH_ORDER: 'brave,serpsearch,tavily,firecrawl,outcrawl,exa',
+      BRAVE_SEARCH_API_KEY: 'test-brave', TAVILY_API_KEY: 'test-tavily', FIRECRAWL_API_KEY: 'test-firecrawl',
+      OUTCRAWL_API_KEY: 'test-outcrawl', EXA_API_KEY: 'test-exa', SERPSEARCH_API_KEY: 'test-serpsearch',
+    },
+    search({ url }) {
+      if (url.hostname === 'api.search.brave.com') {
+        const results = url.searchParams.get('q') === '查备用渠道' ? [] : [HIT];
+        return Response.json({ web: { results } }, { headers: {
+          'X-RateLimit-Limit': '5, 100', 'X-RateLimit-Remaining': '4, 83', 'X-RateLimit-Reset': '1, 1000000',
+        } });
+      }
+      if (url.hostname === 'api.serpsearch.com') return Response.json({ organic_results: [HIT] }, { headers: {
+        'X-Quota-Limit': '1000', 'X-Quota-Remaining': '500', 'X-Quota-Used': '400', 'X-Quota-Reserved': '100',
+        'X-RateLimit-Remaining': '9', 'X-RateLimit-Reset': '1798790400',
+      } });
+      if (url.pathname === '/usage') return Response.json({ key: { usage: 5, limit: 20 }, account: { plan_usage: 12, plan_limit: 25 } });
+      if (url.pathname === '/v2/team/credit-usage') return Response.json({ success: true, data: { remainingCredits: 25, planCredits: 40 } });
+      if (url.pathname === '/v1/credits') return Response.json({ balance: '12.50' });
+      throw new Error('发送了未预期的渠道请求');
+    },
+  });
+  const read = async (token) => (await mcpResult(await mcpPost(f, {
+    id: 1, method: 'tools/call', params: { name: 'web_usage', arguments: {} },
+  }, { token, modern: true }))).structuredContent;
+  assert.equal((await f.post('/v1/search', { query: '查额度示例' })).status, 200);
+  const fallback = await (await f.post('/v1/search', { query: '查备用渠道' })).json();
+  assert.equal(fallback.provider, 'serpsearch');
+  const regular = await read('sk-alpha');
+  assert.equal(regular.tools.web_search.calls, 2);
+  assert.deepEqual(regular.channels.slice(0, 2), [
+    { provider: 'brave', upstream_requests: 2 }, { provider: 'serpsearch', upstream_requests: 1 },
+  ]);
+  assert.equal(f.searchCalls.length, 3);
+
+  const [admin, second] = await Promise.all([read('sk-beta'), read('sk-beta')]);
+  assert.equal(admin.tools.web_search.calls, 0);
+  assert.deepEqual(admin, second);
+  assert.equal(admin.channels[0].quotas[0].quota.windows[1].remaining, 83);
+  assert.equal(admin.channels[1].quotas[0].quota.windows[1].remaining, 500);
+  assert.equal(admin.channels[1].quotas[0].quota.windows[1].reserved, 100);
+  assert.equal(admin.channels[2].quotas[0].quota.windows[0].remaining, 15);
+  assert.equal(admin.channels[3].quotas[0].quota.windows[0].remaining, 25);
+  assert.equal(admin.channels[4].quotas[0].quota.windows[0].remaining, 12.5);
+  assert.equal(admin.channels[5].quotas[0].quota, null);
+  assert.doesNotMatch(JSON.stringify(admin), /test-(?:brave|serpsearch|tavily|firecrawl|outcrawl|exa)|sk-beta/);
+  assert.deepEqual(f.searchCalls.slice(3).map(({ url }) => url.pathname).sort(), ['/usage', '/v1/credits', '/v2/team/credit-usage']);
 });
 
 test('WebSocket 握手在转发前校验实际使用的密钥', async (t) => {

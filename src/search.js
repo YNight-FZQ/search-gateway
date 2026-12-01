@@ -57,14 +57,28 @@ function keyBackoff(error) {
   return { limited: true, duration: Math.min(Math.max(delay, 1000), NO_CREDIT_COOLDOWN) };
 }
 
-export function createSearchService(settings, fetchRequest = fetch) {
-  const cache = new Map();
-  const pools = new Map(settings.searchOrder.map((name) => [name, {
-    next: 0, entries: settings.searchProviders[name].keys.map((key) => ({ key, readyAt: 0, limited: false })),
-  }]));
+export function createSearchService(settings, fetchRequest = fetch, usage) {
+  let current;
+  function configure({ searchOrder, searchProviders }) {
+    const pools = new Map(searchOrder.map((name) => {
+      const base = searchProviders[name].baseUrl?.href;
+      const previous = current?.pools.get(name);
+      const oldEntries = previous?.base === base ? previous?.entries : undefined;
+      const byKey = new Map(oldEntries?.map((entry) => [entry.key, entry]));
+      const entries = searchProviders[name].keys.map((key) => byKey.get(key) ?? { key, readyAt: 0, limited: false });
+      const next = oldEntries ? entries.indexOf(oldEntries[previous.next]) : -1;
+      return [name, { base, entries, next: Math.max(0, next) }];
+    }));
+    current = { searchOrder, searchProviders, pools, cache: new Map() };
+  }
+  configure(settings);
 
-  async function get(name, url, init, signal) {
-    const response = await abortable(() => fetchRequest(url, { ...init, signal, redirect: 'error' }), signal);
+  async function get(name, url, init, signal, owner, key) {
+    const response = await abortable(() => {
+      usage?.attempt(owner, name);
+      return fetchRequest(url, { ...init, signal, redirect: 'error' });
+    }, signal);
+    usage?.capture(name, key, response.headers);
     if (response.ok) return JSON.parse(await responseText(response, 2 * 1024 * 1024, signal));
     let status = response.status;
     if (name === 'brave' && (status === 422 || status === 429)) {
@@ -80,27 +94,31 @@ export function createSearchService(settings, fetchRequest = fetch) {
     throw error;
   }
 
-  async function usePool(name, signal, attempt, observe) {
-    const pool = pools.get(name);
+  async function usePool(name, pool, signal, attempt, { observe, owner } = {}) {
     const { entries, next } = pool;
     // 先推进起始位置，使同时到达的搜索从不同密钥开始。
     pool.next = (next + 1) % entries.length;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(settings.searchTimeout)]);
     let limited = false;
     for (let offset = 0; offset < entries.length && !deadline.aborted; offset++) {
-      const entry = entries[(next + offset) % entries.length];
+      const index = (next + offset) % entries.length;
+      const entry = entries[index];
       if (entry.readyAt > Date.now()) {
         limited ||= entry.limited;
         continue;
       }
       const started = Date.now();
       try {
-        const value = await attempt((url, init) => get(name, url, init, deadline), entry.key);
-        observe?.(name, Date.now() - started, Array.isArray(value) && !value.length ? '空结果' : '成功');
+        const value = await attempt((url, init) => get(name, url, init, deadline, owner, entry.key), entry.key);
+        entry.lastStatus = Array.isArray(value) && !value.length ? '空结果' : '成功';
+        entry.lastAttemptAt = Date.now();
+        observe?.(name, entry.lastAttemptAt - started, entry.lastStatus);
         return { value, limited };
       } catch (error) {
         if (signal.aborted) break;
-        observe?.(name, Date.now() - started, deadline.aborted ? '超时' : error.status ?? '失败');
+        entry.lastStatus = deadline.aborted ? '超时' : error.status ?? '失败';
+        entry.lastAttemptAt = Date.now();
+        observe?.(name, entry.lastAttemptAt - started, entry.lastStatus);
         const pause = keyBackoff(error);
         // 查询或渠道本身失败时切换渠道，只有凭证相关失败才试同一渠道的其他密钥。
         if (!pause) break;
@@ -117,6 +135,7 @@ export function createSearchService(settings, fetchRequest = fetch) {
 
   async function search(rawQuery, options = {}, signal = new AbortController().signal) {
     signal.throwIfAborted();
+    const { searchOrder, searchProviders, cache, pools } = current;
     const query = typeof rawQuery === 'string' ? rawQuery.trim() : '';
     if (!query || query.length > MAX_QUERY_LENGTH) throw new GatewayError(400, '搜索词须为 1 至 400 个字符', query ? 'query_too_long' : 'invalid_tool_input');
     const limit = Number.isInteger(options.limit) ? Math.max(1, Math.min(MAX_SEARCH_RESULTS, options.limit)) : 5;
@@ -130,18 +149,18 @@ export function createSearchService(settings, fetchRequest = fetch) {
     if (cached?.expires > Date.now()) return { ...cached.value, cached: true };
     cache.delete(key);
     if (options.cachedOnly) return { query, provider: null, results: [], cachedOnly: true };
-    if (!settings.searchOrder.length) throw new GatewayError(503, '网关尚未配置搜索渠道');
+    if (!searchOrder.length) throw new GatewayError(503, '网关尚未配置搜索渠道');
 
     let successful = false;
     let quotaLimited = false;
     const parameters = { query, limit, topic, allow, block, recency, start };
     const deadline = Number.isFinite(options.timeout) && options.timeout > 0
       ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, Math.min(120_000, Math.floor(options.timeout * 1000))))]) : signal;
-    for (const name of settings.searchOrder) {
-      const { value: results, limited } = await usePool(name, deadline, async (request, credential) => {
-        const raw = await searchAdapters[name](request, credential, parameters, settings.searchProviders[name]);
+    for (const name of searchOrder) {
+      const { value: results, limited } = await usePool(name, pools.get(name), deadline, async (request, credential) => {
+        const raw = await searchAdapters[name](request, credential, parameters, searchProviders[name]);
         return normalizeHits(raw, parameters);
-      }, options.observe);
+      }, options);
       signal.throwIfAborted();
       if (deadline.aborted) throw new GatewayError(504, '搜索超过调用指定的时限');
       quotaLimited ||= limited;
@@ -160,15 +179,36 @@ export function createSearchService(settings, fetchRequest = fetch) {
     throw new GatewayError(502, '搜索渠道暂不可用，请检查密钥或服务连通性');
   }
 
-  async function extract(url, signal) {
+  async function extract(url, signal, owner) {
+    const { pools } = current;
     for (const [name, adapter] of Object.entries(extractAdapters)) {
       if (!pools.has(name)) continue;
-      const { value: page } = await usePool(name, signal, (request, credential) => adapter(request, credential, url));
+      const { value: page } = await usePool(name, pools.get(name), signal, (request, credential) => adapter(request, credential, url), { owner });
       signal.throwIfAborted();
       if (typeof page?.content === 'string' && page.content.trim()) return page;
     }
     return null;
   }
 
-  return { search, extract };
+  function keyStatus(name, key) {
+    const entry = current.pools.get(name)?.entries.find((record) => record.key === key);
+    return { cooldownUntil: entry?.readyAt > Date.now() ? new Date(entry.readyAt).toISOString() : null,
+      lastAttemptAt: entry?.lastAttemptAt ? new Date(entry.lastAttemptAt).toISOString() : null, lastStatus: entry?.lastStatus ?? null };
+  }
+
+  async function testKey(name, provider, key, signal) {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(settings.searchTimeout)]);
+    const parameters = { query: 'IANA example domains', limit: 1, topic: 'general', allow: [], block: [] };
+    try {
+      const data = await searchAdapters[name]((url, init) => get(name, url, init, deadline, '', key), key, parameters, provider);
+      if (!Array.isArray(data)) throw new GatewayError(502, '渠道返回的数据格式不符合预期');
+      return normalizeHits(data, parameters).length;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (deadline.aborted) throw new GatewayError(504, '渠道测试超时');
+      throw error instanceof GatewayError ? error : new GatewayError(502, '无法连接渠道或读取响应');
+    }
+  }
+
+  return { search, extract, configure, activeProviders: () => current.searchOrder, keyStatus, testKey };
 }

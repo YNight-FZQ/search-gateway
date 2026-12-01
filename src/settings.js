@@ -6,7 +6,16 @@ export class GatewayError extends Error {
   }
 }
 
-export function readSettings(env = process.env) {
+export function parseHttpAddress(value, name) {
+  const url = URL.canParse(value) ? new URL(value) : null;
+  if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error(`${name} 必须是无凭证、查询参数或片段的 HTTP 地址`);
+  }
+  url.pathname = url.pathname.replace(/\/+$/, '');
+  return url;
+}
+
+export function readSettings(env = process.env, { storedConfiguration = false } = {}) {
   const integer = (name, fallback, min, max) => {
     const value = Number(env[name] || fallback);
     if (!Number.isInteger(value) || value < min || value > max) {
@@ -14,31 +23,35 @@ export function readSettings(env = process.env) {
     }
     return value;
   };
-  const httpUrl = (name) => {
-    const value = env[name]?.trim();
+  const httpUrl = (name, source = env) => {
+    const value = source[name]?.trim();
     if (!value) return null;
-    const url = new URL(value);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-      throw new Error(`${name} 必须是无凭证、查询参数或片段的 HTTP 地址`);
-    }
-    url.pathname = url.pathname.replace(/\/+$/, '');
-    return url;
+    return parseHttpAddress(value, name);
   };
 
   const newApi = httpUrl('NEW_API_BASE_URL');
   if (!newApi) throw new Error('请设置 NEW_API_BASE_URL');
   newApi.pathname = newApi.pathname.replace(/\/v1$/, '');
 
-  const gatewayApiKeys = [...new Set((env.GATEWAY_API_KEYS ?? '').split(',').map((key) => key.trim()).filter(Boolean))];
-  if (!gatewayApiKeys.length) throw new Error('请在 GATEWAY_API_KEYS 中配置至少一个网关密钥，多个用英文逗号分隔');
+  const adminKey = env.GATEWAY_ADMIN_KEY?.trim() || '';
+  if (adminKey && !/^[!-~]{1,512}$/.test(adminKey)) throw new Error('GATEWAY_ADMIN_KEY 须为 1 至 512 个无空格的 ASCII 字符');
+  const seed = storedConfiguration ? {} : env;
+  const gatewayApiKeys = [...new Set((seed.GATEWAY_API_KEYS ?? '').split(',').map((key) => key.trim()).filter(Boolean))];
+  if (!gatewayApiKeys.length && !adminKey && !storedConfiguration) {
+    throw new Error('请在 GATEWAY_API_KEYS 中配置至少一个网关密钥，多个用英文逗号分隔');
+  }
+  const mcpUsageAdminKeys = [...new Set((seed.MCP_USAGE_ADMIN_KEYS ?? '').split(',').map((key) => key.trim()).filter(Boolean))];
+  if (mcpUsageAdminKeys.some((key) => !gatewayApiKeys.includes(key))) {
+    throw new Error('MCP_USAGE_ADMIN_KEYS 中的密钥必须已配置在 GATEWAY_API_KEYS 中');
+  }
 
-  const keys = (name) => [...new Set([env[name + 'S'], env[name]].flatMap((value) => (value ?? '').split(','))
+  const keys = (name) => [...new Set([seed[name + 'S'], seed[name]].flatMap((value) => (value ?? '').split(','))
     .map((key) => key.trim()).filter(Boolean))];
   const keyPool = (name) => ({ keys: keys(name) });
   const urlPool = (urlName, keyName) => {
-    const baseUrl = httpUrl(urlName);
+    const baseUrl = httpUrl(urlName, seed);
     const credentials = keys(keyName);
-    return { baseUrl, keys: baseUrl ? (credentials.length ? credentials : [null]) : [] };
+    return { baseUrl, keys: !credentials.length && baseUrl ? [null] : credentials };
   };
   const searchProviders = {
     tavily: keyPool('TAVILY_API_KEY'),
@@ -54,9 +67,10 @@ export function readSettings(env = process.env) {
     tinyfish: keyPool('TINYFISH_API_KEY'),
     custom: urlPool('CUSTOM_SEARCH_BASE_URL', 'CUSTOM_SEARCH_API_KEY'),
   };
-  if (!searchProviders.keenable.keys.length && env.KEENABLE_PUBLIC === 'on') searchProviders.keenable.keys.push(null);
+  const keenablePublic = seed.KEENABLE_PUBLIC === 'on';
+  if (!searchProviders.keenable.keys.length && keenablePublic) searchProviders.keenable.keys.push(null);
   const supported = Object.keys(searchProviders);
-  const searchOrder = [...new Set((env.SEARCH_ORDER || supported.join(','))
+  const searchOrder = [...new Set((seed.SEARCH_ORDER || supported.join(','))
     .split(',').map((name) => name.trim().toLowerCase()).filter(Boolean))];
   if (!searchOrder.length || searchOrder.some((name) => !Object.hasOwn(searchProviders, name))) {
     throw new Error('SEARCH_ORDER 只接受 ' + supported.join('、'));
@@ -69,10 +83,23 @@ export function readSettings(env = process.env) {
   if (!['auto', 'always'].includes(upstreamStream)) {
     throw new Error('UPSTREAM_STREAM 只接受 auto、always');
   }
+  const mcpEnabled = env.MCP_ENABLED || 'off';
+  if (!['on', 'off'].includes(mcpEnabled)) throw new Error('MCP_ENABLED 只接受 on、off');
+  const mcpAllowedOrigins = new Set((env.MCP_ALLOWED_ORIGINS ?? '').split(',').map((value) => value.trim()).filter(Boolean).map((value) => {
+    const url = URL.canParse(value) ? new URL(value) : null;
+    if (!url || !['http:', 'https:'].includes(url.protocol) || url.href !== url.origin + '/') {
+      throw new Error('MCP_ALLOWED_ORIGINS 必须填写 HTTP 或 HTTPS 来源地址，例如 https://app.example.org');
+    }
+    return url.origin;
+  }));
 
   return {
     newApi,
+    adminKey,
     gatewayApiKeys,
+    mcpEnabled: mcpEnabled === 'on',
+    mcpAllowedOrigins,
+    mcpUsageAdminKeys,
     port: integer('PORT', 8080, 1, 65535),
     host: env.HOST || '0.0.0.0',
     upstreamTimeout: integer('UPSTREAM_TIMEOUT_MS', 120_000, 1000, 600_000),
@@ -82,7 +109,10 @@ export function readSettings(env = process.env) {
     maxSearchCalls: integer('MAX_SEARCH_CALLS', 6, 1, 20),
     pageTimeout: integer('FETCH_TIMEOUT_MS', 12_000, 500, 60_000),
     extractFallback: env.FETCH_PROVIDER_FALLBACK === 'on',
-    searchOrder: searchOrder.filter((name) => searchProviders[name].keys.length),
+    configuredSearchOrder: searchOrder,
+    keenablePublic,
+    searchOrder: searchOrder.filter((name) => searchProviders[name].keys.length &&
+      (!Object.hasOwn(searchProviders[name], 'baseUrl') || searchProviders[name].baseUrl)),
     searchProviders,
     searchCacheMs: integer('SEARCH_CACHE_SECONDS', 300, 0, 3600) * 1000,
     directRate: integer('DIRECT_REQUESTS_PER_MINUTE', 60, 1, 6000),

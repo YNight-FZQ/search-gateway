@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>搜索网关管理后台</title>
+  <link rel="stylesheet" href="/gateway-admin/style.css">
+  <script type="module" src="/gateway-admin/app.js"></script>
+</head>
+<body>
+  <main id="sign-in" class="sign-in">
+    <div class="login-card">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span> 搜索网关</div>
+      <h1>登录管理后台</h1>
+      <form id="sign-in-form" method="post">
+        <label class="field" for="admin-key">管理员密钥</label>
+        <input id="admin-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required autofocus>
+        <p id="login-notice" class="notice" role="status"></p>
+        <button class="primary" id="sign-in-button" type="submit">登录</button>
+      </form>
+    </div>
+  </main>
+
+  <div id="workspace" class="workspace" hidden>
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span> 搜索网关</div>
+      <nav aria-label="管理菜单">
+        <button type="button" id="tab-channels" class="nav-button" aria-current="page">搜索渠道</button>
+        <button type="button" id="tab-keys" class="nav-button">网关密钥</button>
+      </nav>
+      <button type="button" id="sign-out" class="nav-button sign-out">退出登录</button>
+    </aside>
+
+    <main class="main-content">
+      <header class="toolbar">
+        <div><h1 id="page-title">搜索渠道</h1><p id="page-caption"></p></div>
+        <div class="actions">
+          <button type="button" id="reload">重新加载</button>
+          <button type="button" id="refresh-quotas">刷新额度</button>
+          <button type="button" id="save" class="primary" disabled>保存配置</button>
+        </div>
+      </header>
+      <p id="notice" class="notice main-notice" role="status"></p>
+
+      <section id="channels-view" class="channels-view" aria-label="搜索渠道管理">
+        <section class="panel channel-list-panel" aria-labelledby="channels-heading">
+          <div class="list-header"><h2 id="channels-heading">渠道顺序</h2><span id="channel-count"></span></div>
+          <ul id="channel-list" class="channel-list"></ul>
+        </section>
+        <section id="channel-detail" class="panel" aria-label="渠道详情"></section>
+      </section>
+
+      <section id="keys-view" class="panel keys-view" aria-labelledby="keys-heading" hidden>
+        <div class="panel-heading">
+          <div><h2 id="keys-heading">客户端访问密钥</h2><p>用于模型、独立搜索接口和 MCP 客户端。</p></div>
+          <button type="button" id="add-gateway-key" class="primary">添加网关密钥</button>
+        </div>
+        <div id="gateway-list" class="key-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="key-dialog" aria-labelledby="key-dialog-title">
+    <form id="key-form" method="dialog">
+      <h2 id="key-dialog-title"></h2>
+      <label for="key-label" class="field">名称</label>
+      <input id="key-label" type="text" maxlength="80" placeholder="例如 生产环境">
+      <label for="key-value" class="field">完整密钥</label>
+      <input id="key-value" type="password" maxlength="4096" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <p id="key-help" class="hint"></p>
+      <label class="check-label"><input id="key-enabled" type="checkbox"> 启用密钥</label>
+      <label id="quota-toggle" class="check-label" hidden><input id="key-usage-admin" type="checkbox"> 可以通过 MCP 查看渠道额度</label>
+      <p id="key-notice" class="notice" role="status"></p>
+      <div class="actions dialog-actions">
+        <button type="button" id="cancel-key">取消</button>
+        <button type="submit" class="primary">应用到草稿</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

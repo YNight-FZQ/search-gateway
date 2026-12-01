@@ -1,12 +1,12 @@
 # New API 搜索与网页正文网关
 
-网关部署在 New API 前面，为模型对话提供联网搜索和网页正文抓取，也支持通过 HTTP（超文本传输协议）接口直接调用。可配置 12 个搜索渠道，每个渠道都支持多枚密钥。 [设计说明](./DESIGN.md)
+网关部署在 New API 前面，为模型对话提供联网搜索和网页正文抓取，也支持直接调用 HTTP（超文本传输协议）接口和启用 MCP（模型上下文协议）入口。可配置 12 个搜索渠道，每个渠道都支持多枚密钥。可启用独立鉴权的后台管理渠道和客户端密钥。 [设计说明](./DESIGN.md)
 
 下载 ZIP 后，在解压目录中按使用说明配置同机部署和客户端接入。[GitHub 版本下载](https://github.com/YNight-FZQ/search-gateway/releases/latest) · [使用说明](./使用说明.md)
 
 ## 同机部署
 
-1. 进入本目录，复制 `.env.example` 为 `.env`。填入网关容器可以访问的 New API 内网地址、`GATEWAY_API_KEYS` 和至少一个搜索渠道。 [搜索渠道和密钥配置](#搜索渠道与多密钥)
+1. 进入本目录，复制 `.env.example` 为 `.env`。填入网关容器可以访问的 New API 内网地址。可以在 `.env` 里填 `GATEWAY_API_KEYS` 和搜索渠道，也可以通过管理员密钥开启管理后台来添加。 [搜索渠道和密钥配置](#搜索渠道与多密钥) · [管理后台](#管理后台)
 2. 启动网关。默认监听宿主机 `127.0.0.1:8080`，对外可沿用已有 HTTPS 反向代理。
 
 ```sh
@@ -30,17 +30,21 @@ location ~ ^/(v1/|coding/v1/) {
     client_max_body_size 32m;
 }
 
+location ~ ^/gateway-admin(/|$) {
+    proxy_pass http://127.0.0.1:8080;
+}
+
 location / {
     proxy_pass http://127.0.0.1:3000;
 }
 ```
 
-也可以直接用 Node.js 22 或更新版本运行。`.env` 中的上游地址此时可直接使用当前进程能访问的本机地址。
+也可以直接用 Node.js 22.5 或更新版本运行。`.env` 中的上游地址此时可直接使用当前进程能访问的本机地址。
 
 ```sh
 npm ci
 npm test
-node --env-file=.env src/main.js
+node --experimental-sqlite --env-file=.env src/main.js
 ```
 
 ### 配置项
@@ -48,21 +52,36 @@ node --env-file=.env src/main.js
 | 环境变量 | 默认值与行为 |
 | --- | --- |
 | `NEW_API_BASE_URL` | 必填。填写可达的 New API 基础地址，末尾 `/v1` 可省略。 |
-| `GATEWAY_API_KEYS` | 必填。填写允许访问网关的完整密钥，多个用英文逗号分隔，例如 `sk-user-a,sk-user-b`。 |
+| `GATEWAY_API_KEYS` | 环境变量配置模式下必填。填写允许访问网关的完整密钥，多个用英文逗号分隔，例如 `sk-user-a,sk-user-b`。后台启用时可从空列表开始添加。 |
+| `GATEWAY_ADMIN_KEY` | 可选。填写独立的管理员密钥以启用 `/gateway-admin`，可用 `openssl rand -hex 32` 生成。 |
+| `GATEWAY_DATA_DIR` | 持久化配置目录。Node.js 直接运行时默认 `.gateway-data`，Compose 使用 `/app/data` 上的 `gateway-data` 数据卷。 |
+| `MCP_ENABLED` | 默认 `off`。设置 `on` 后开放 `/v1/mcp`。 |
+| `MCP_ALLOWED_ORIGINS` | 按需填写浏览器客户端的来源地址，例如 `https://app.example.org`。多个用英文逗号分隔。 |
+| `MCP_USAGE_ADMIN_KEYS` | 可选。环境变量模式下的额度访问权限，多个用英文逗号分隔。管理后台首次导入，后续可在网关密钥页调整。 |
 | 搜索渠道环境变量 | 按需启用，渠道密钥留在服务端。见下节。 |
 | `SEARCH_ORDER` | 按顺序使用配置了凭证或地址的渠道。填写部分渠道时，只尝试所列渠道。 |
 | `SEARCH_AUTO` | `intent` 按明显的网页意图补工具。`always` 主动提供。`off` 仅处理已被客户端声明的可识别工具。每种模式都会遵守 HTTP 工具选择和可识别的禁网要求。 |
 | `UPSTREAM_STREAM` | `auto` 跟随客户端，上游明确要求流式时从普通请求切换。`always` 可用于仅支持流式的 New API 模型渠道。 |
 | `UPSTREAM_TIMEOUT_MS`、`SEARCH_TIMEOUT_MS`、`FETCH_TIMEOUT_MS` | 默认分别为 120 秒、6.5 秒每渠道、12 秒每页。网页期限涵盖解析域名、连接、跳转和读正文。 |
 | `FETCH_PROVIDER_FALLBACK` | 默认 `off`。设置 `on` 后，符合条件的直接抓取失败可以尝试已启用的 Tavily Extract 或 Exa Contents。 |
-| `SEARCH_CACHE_SECONDS`、`MAX_SEARCH_CALLS`、`DIRECT_REQUESTS_PER_MINUTE` | 默认缓存 300 秒，每个模型或批量请求最多 6 次网页操作，每枚网关密钥每分钟最多 60 次独立请求。 |
+| `SEARCH_CACHE_SECONDS`、`MAX_SEARCH_CALLS`、`DIRECT_REQUESTS_PER_MINUTE` | 默认缓存 300 秒，每个模型或批量请求最多 6 次网页操作，每枚网关密钥每分钟最多 60 次独立请求与 MCP 工具调用。 |
 | `MAX_BODY_MB`、`ACCESS_LOG` | 默认 32 MiB（兆字节）。日志记录请求编号、动作、渠道、状态和耗时。`ACCESS_LOG=off` 可关闭访问日志。 |
 
-网关按 `GATEWAY_API_KEYS` 在本地校验请求。使用完整密钥，保留实际的 `sk-` 前缀。常规模型请求、独立工具接口及 WebSocket 握手都需要匹配，缺少或未配置在列表中的密钥返回 `401`。`GET /healthz` 和浏览器跨域预检可直接访问。
+网关按环境变量或管理后台维护的密钥列表在本地校验请求。使用完整密钥，保留实际的 `sk-` 前缀。常规模型请求、独立工具与 MCP 调用及 WebSocket 握手都需要匹配，缺少或未配置在列表中的密钥返回 `401`。`GET /healthz` 和来源获准的浏览器跨域预检可直接访问。
 
 同时使用模型和网页工具时，把用户已有的 New API 令牌写入列表。模型请求转发原密钥，由 New API 校验和计量。仅调用独立搜索或抓取时，可以配置单独的网关密钥，运行工具无需调用 New API 的模型列表接口。搜索和提取消耗渠道额度，缓存、独立接口限流和 Codex 出处编号按网关密钥隔离。
 
-从旧版升级时先在 `.env` 填入 `GATEWAY_API_KEYS`。新增或移除密钥后，Docker 部署运行 `docker compose up -d --force-recreate search-gateway` 重新加载配置，直接运行 Node.js 时重启进程。网关列表决定独立工具的访问权限。
+通过环境变量模式运行时，改动 `.env` 后重新创建 Docker 容器或重启 Node.js 进程。启用持久化配置后，通过管理后台保存修改即可生效。
+
+## 管理后台
+
+1. 在 `.env` 设置 `GATEWAY_ADMIN_KEY`，选用一个与渠道和客户端密钥均独立的随机密钥。
+2. 运行 `docker compose up -d --build`，打开 `http://127.0.0.1:8080/gateway-admin`。需要远程访问时，把反向代理的 `/gateway-admin` 和 `/gateway-admin/` 下的路径转发到网关，并使用 HTTPS。
+3. 输入管理员密钥登录。先在页面编辑渠道、顺序和两类密钥，再点「保存配置」。保存后的配置对新的 HTTP 请求和 WebSocket 握手即时生效。
+
+搜索渠道页可启停和排序 12 个渠道，管理每个渠道的多枚密钥，并单独测试已保存的密钥。网关密钥页可新增、替换、停用和删除客户端密钥，也可分配查看上游额度的权限。客户端密钥用于模型调用时，要与实际 New API 令牌匹配。
+
+后台初次启动时把环境变量里的渠道、密钥和权限导入 SQLite。数据库 `gateway.sqlite` 成为这部分配置的来源。升级时保留 `gateway-data` 数据卷。移除 `GATEWAY_ADMIN_KEY` 可关闭后台入口。数据库保存渠道密钥原值和客户端密钥校验指纹。管理查询只返回脱敏值，浏览器把管理员密钥保留在当前页面内存中，刷新页面后重新登录。
 
 ## 搜索渠道与多密钥
 
@@ -92,7 +111,7 @@ BRAVE_SEARCH_API_KEYS=你的另一组密钥一,你的另一组密钥二
 
 ## 直接验证两种能力
 
-先将示例变量 `NEW_API_TOKEN` 设为写入 `GATEWAY_API_KEYS` 的一枚密钥。下例查询词用于测试渠道，固定网址用于独立测试正文。如果直接访问可用，抓取结果会包含网页标题、正文和最终网址。
+先将示例变量 `NEW_API_TOKEN` 设为网关列表中已启用的一枚密钥。下例查询词用于测试渠道，固定网址用于独立测试正文。如果直接访问可用，抓取结果会包含网页标题、正文和最终网址。
 
 ```sh
 curl -fsS http://127.0.0.1:8080/v1/search \
@@ -116,9 +135,27 @@ curl -fsS http://127.0.0.1:8080/v1/fetch \
 
 仅缓存的调用可设置 `external_web_access: false`，Codex 独立接口将它放在 `settings`，Responses 托管搜索放在工具声明中。`cached` 和 `indexed` 只查询本进程已有缓存。未命中时搜索返回空，正文读取返回未命中。网页取页校验每次 DNS（域名解析）结果并固定已验证的公网地址，所有 HTTP 重定向均重新检查。正文支持常见静态 HTML、Markdown 和纯文本，单页解压后上限 2 MiB，输出默认最多 32,000 字符。网页缺正文、需要登录、响应超限或格式不支持会报告失败。提取服务可选回退限于公网验证已通过、无查询参数、未要求限制域名或刷新缓存、且使用默认正文格式的请求，最终网址无法验证时返回 `null`。
 
+## 远程 MCP
+
+在服务器 `.env` 中设置 `MCP_ENABLED=on`，按同机部署步骤启动网关。客户端选择 **Streamable HTTP（流式 HTTP 传输）**，网址填 `https://gateway.example.org/v1/mcp`。请求头填 `Authorization: Bearer 你的网关密钥`，密钥须已在网关列表中启用。使用浏览器直连时，把浏览器应用的来源加入 `MCP_ALLOWED_ORIGINS`。 [传输规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+
+| 工具 | 输入与结果 |
+| --- | --- |
+| `web_search` | 必填 `query`，可选 `max_results`、`topic`、`recency`（天）和域名限制。返回实际渠道和结果摘要。 |
+| `web_fetch` | `url` 或 `urls` 二选一，可选 `format`、`char_limit` 和域名限制。批量上限为 `MAX_SEARCH_CALLS`，逐个网址返回正文或错误。 |
+| `web_crawl` | 必填起始 `url`，可选 `max_pages`、`max_depth`、`format` 和每页 `char_limit`（默认 4,000）。返回多页正文和失败页面。 |
+| `web_map` | 必填起始 `url`，可选 `max_pages`、`max_depth`、`max_urls`（默认 100）。结合 XML 站点地图和网页链接返回站内网址。 |
+| `web_usage` | 无需参数。返回当前网关密钥的成功、失败、缓存命中和渠道请求数。管理员另可查看可获取的渠道额度。 |
+
+模型工具、独立 HTTP 接口和 MCP 共用搜索渠道、密钥池与搜索和取页缓存。独立 HTTP 接口和 MCP 共用每枚网关密钥的调用频率上限。MCP 支持 `2026-07-28` 及采用初始化握手的旧版 Streamable HTTP 客户端。
+
+站点工具由网关直接访问公开网址，只在起始网址的同源范围内发现和访问页面，遵守 `robots.txt`。`max_pages` 的上限和默认值均取 `MAX_SEARCH_CALLS`，`max_depth` 默认 2，范围为 0 至 5。地图最多读取 4 份 XML 地图文件，支持索引和 gzip 压缩文件。每次站点操作共用一个 `FETCH_TIMEOUT_MS` 时限，已取得的部分结果会随 `truncated` 状态返回。 [站点抓取规则](https://www.rfc-editor.org/rfc/rfc9309.html)
+
+用量按网关密钥统计，从进程启动时累计。`web_fetch` 按网页读取次数计数，`upstream_requests` 记录发给渠道的实际请求，包含换密钥和渠道回退产生的尝试。通过 `MCP_USAGE_ADMIN_KEYS` 或后台网关密钥页可授权查看上游额度。Tavily、Firecrawl 和 Outcrawl 的额度来自接口，Brave、SerpSearch 的额度来自最近一条响应。`quota: null` 表示当前没有可读额度。账户或订阅级额度按服务商的范围展示，同一订阅的多枚密钥可能共享数值。Outcrawl 显示已记账积分余额，免费月度额度以服务的账单页为准。 [Tavily](https://docs.tavily.com/documentation/api-reference/endpoint/usage) · [Firecrawl](https://docs.firecrawl.dev/api-reference/endpoint/credit-usage) · [Outcrawl](https://outcrawl.ai/docs/billing/credits) · [Brave](https://api-dashboard.search.brave.com/documentation/guides/rate-limiting) · [SerpSearch](https://serpsearch.com/docs#response-headers)
+
 ## 九个客户端
 
-表中以 `https://gateway.example.org` 代表反向代理入口。使用 New API 的模型标识及已加入 `GATEWAY_API_KEYS` 的 New API 令牌。要让网关在模型回合执行网页工具，所用上游模型及渠道必须支持普通函数调用。
+表中以 `https://gateway.example.org` 代表反向代理入口。使用 New API 的模型标识和网关已启用的 New API 令牌。要让网关在模型回合执行网页工具，所用上游模型及渠道必须支持普通函数调用。
 
 | 客户端 | 接入方式 |
 | --- | --- |

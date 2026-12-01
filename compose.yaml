@@ -9,6 +9,7 @@ services:
     environment:
       NEW_API_BASE_URL: ${NEW_API_BASE_URL:-http://host.docker.internal:3000}
       GATEWAY_API_KEYS: ${GATEWAY_API_KEYS:-}
+      GATEWAY_DATA_DIR: /app/data
       HOST: 0.0.0.0
       PORT: "8080"
     ports:
@@ -16,6 +17,8 @@ services:
     extra_hosts:
       - host.docker.internal:host-gateway
     read_only: true
+    volumes:
+      - gateway-data:/app/data
     security_opt:
       - no-new-privileges:true
     healthcheck:
@@ -24,3 +27,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
+
+volumes:
+  gateway-data:
