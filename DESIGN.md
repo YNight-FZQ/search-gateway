@@ -1,6 +1,6 @@
 # New API 联网搜索与网页抓取网关设计
 
-调研日期为 2026 年 11 月 30 日。设计依据包括本地 New API `04dfcbb71`、FreeLLMAPI `6a5705a8`、下表对应的官方文档和源码，以及本机安装的 WorkBuddy 5.9.3 与 Claude Code 2.1.319。源码与协议核对、模拟接口测试、真实客户端联调是三种不同的证据。九个客户端的真实联调需要分别记录版本和结果。
+调研日期为 2026 年 11 月 30 日。设计依据包括本地 New API `04dfcbb71`、下表对应的官方文档和源码，以及本机安装的 WorkBuddy 5.9.3 与 Claude Code 2.1.319。源码与协议核对、模拟接口测试、真实客户端联调是三种不同的证据。九个客户端的真实联调需要分别记录版本和结果。
 
 ## 用户会看到什么
 
@@ -20,11 +20,11 @@
 | Qoder | CLI 和 SDK 列出 `WebSearch`、`WebFetch`。官方 SDK 说明 `WebFetch` 抓取后会发起用途为 `web_fetch` 的模型调用来总结。Cloud Agents 则有云端内置工具集。 | 桌面自定义模型可选择 Chat Completions、Responses 或 Anthropic 兼容接口，填网关对应的模型地址。CLI 取决于账号的模型接入向导。桌面原生工具、云端工具出口及结果卡片需单独验证。[桌面自定义模型](https://docs.qoder.com/qoder/custom-models) · [CLI 自定义模型](https://docs.qoder.com/cli/custom-models) · [摘要回合](https://docs.qoder.com/cli/sdk/references-typescript) · [云端工具](https://docs.qoder.com/cloud-agents/tools) |
 | Hermes Agent | 原生工具为 `web_search(query, limit)` 和 `web_extract(urls, char_limit)`。搜索和提取可选不同提供方，提取支持多个网址。 | 需要支持 `web_extract` 的批量输入和每个网址各自的结果。Hermes 也有将搜索声明给支持托管工具的模型提供方的模式。[官方说明](https://hermes-agent.nousresearch.com/docs/user-guide/features/web-search) · [工具注册与参数](https://github.com/NousResearch/hermes-agent/blob/e6c993185d27d153eeaae8ede5a05bec76591839/tools/web_tools.py) |
 | WorkBuddy | 桌面版 5.9.3 注册了 `WebSearch`、`WebFetch`。该版本发行包的 `codebuddy-lite-wb.mjs` 中可见搜索请求 `/agenttool/v1/search`，抓取有 `/agenttool/v1/webfetch` 服务和本地读取路径。 | 自定义模型走 OpenAI 兼容的 Chat Completions，模型对话可以由网关提供搜索和正文。桌面工具服务有自己的地址，原生结果显示和账号行为需单独验证。[官方模型配置](https://www.workbuddy.ai/docs/zh/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Model-Configuration) |
-| 小米 MiMo Code | `websearch` 在核对的官方版本调用 Exa 的 `web_search_exa`。`webfetch` 由客户端 HTTP 组件访问目标站点，并可做 HTML 到 Markdown 的转换。 | MiMo 自带的搜索服务有独立传输。网关在模型回合提供搜索和正文，网关自身调用四个渠道的 HTTP 接口。[搜索源码](https://github.com/XiaomiMiMo/MiMo-Code/blob/a2ad358ac6612a567240e143124b32978f31ebd6/packages/cli/src/tool/websearch/index.ts) · [抓取源码](https://github.com/XiaomiMiMo/MiMo-Code/blob/a2ad358ac6612a567240e143124b32978f31ebd6/packages/cli/src/tool/webfetch.ts) |
+| 小米 MiMo Code | `websearch` 在核对的官方版本调用 Exa 的 `web_search_exa`。`webfetch` 由客户端 HTTP 组件访问目标站点，并可做 HTML 到 Markdown 的转换。 | MiMo 自带的搜索服务有独立传输。网关在模型回合提供搜索和正文，搜索由网关配置的渠道执行。[搜索源码](https://github.com/XiaomiMiMo/MiMo-Code/blob/a2ad358ac6612a567240e143124b32978f31ebd6/packages/cli/src/tool/websearch/index.ts) · [抓取源码](https://github.com/XiaomiMiMo/MiMo-Code/blob/a2ad358ac6612a567240e143124b32978f31ebd6/packages/cli/src/tool/webfetch.ts) |
 
 ## 部署与请求路径
 
-建议拓扑为「客户端 → 对外反向代理 → 搜索网关 → 内网 New API → 原模型上游」。用户原有入口由反向代理决定，网关到 New API 使用独立的内网地址，避免流量绕回自己。域名下的管理后台可由原反向代理直接指向 New API。FreeLLMAPI 的参考价值是把模型的工具调用、真实搜索和后续模型回合接起来。它的参考搜索路由无法直接承担九个客户端的全部抓取协议。[FreeLLMAPI 搜索实现](https://github.com/tashfeenahmed/freellmapi/blob/6a5705a8/server/src/lib/responses-web-search.ts) · [New API 工具路由](https://github.com/QuantumNous/new-api/blob/04dfcbb71/router/relay-router.go#L115)
+建议拓扑为「客户端 → 对外反向代理 → 搜索网关 → 内网 New API → 原模型上游」。用户原有入口由反向代理决定，网关到 New API 使用独立的内网地址，避免流量绕回自己。域名下的管理后台可由原反向代理直接指向 New API。 [New API 工具路由](https://github.com/QuantumNous/new-api/blob/04dfcbb71/router/relay-router.go#L115)
 
 | 入口 | 网关职责 |
 | --- | --- |
@@ -36,7 +36,7 @@
 
 ## 两个执行过程
 
-**搜索。** 输入包含搜索词、结果数量以及适用的域名、时效和缓存限制。按部署配置调用 Tavily Search、Brave Search、Exa Search、SearXNG，处理超时、空结果或限额后尝试下一可用渠道。输出原始 URL、标题、检索摘要、可用的发布日期与出处编号。一次搜索只把所需查询和过滤参数交给搜索渠道。[Tavily](https://docs.tavily.com/documentation/api-reference/endpoint/search) · [Brave](https://api-dashboard.search.brave.com/app/documentation/web-search/get-started) · [Exa](https://exa.ai/docs/reference/search) · [SearXNG](https://docs.searxng.org/dev/search_api.html)
+**搜索。** 输入包含搜索词、结果数量以及适用的域名、时效和缓存限制。网关按部署配置选择渠道和可用密钥，处理超时、空结果或限额后尝试下一可用渠道。输出原始 URL、标题、检索摘要、可用的发布日期与出处编号。一次搜索只把所需查询和过滤参数交给搜索渠道。 [搜索渠道与多密钥](./README.md#搜索渠道与多密钥)
 
 **抓取。** 已知 URL 可以直接读取。静态公开网页可以由网关从目标站取回并提取正文，也可使用 Tavily Extract、Exa Contents。输出包含请求 URL、可确定的最终 URL、正文、实际内容格式和截断标记。只有读取正文成功才报告成功。需要登录、没有可提取内容、格式不支持、超时等情况返回明确状态；缓存命中仍需标明来源。取页时不向目标站转发 New API 令牌、Cookie 或其他客户端凭证。每次连接、每次重定向均检查域名规则及目标 IP，并限制时长、跳数与解压后大小，以保护同机服务。[Tavily Extract](https://docs.tavily.com/documentation/api-reference/endpoint/extract) · [Exa Contents](https://exa.ai/docs/reference/get-contents)
 
@@ -74,7 +74,7 @@
 
 ### 默认设置和实现取舍
 
-- 搜索提供方依次尝试 Tavily、Brave、Exa、SearXNG，顺序可配置。网页优先直接抓取，失败时可尝试已启用的 Tavily 或 Exa 提取服务。请求有域名限制时，每次跳转都必须受同一约束；无法验证跳转的提取渠道不参与此次回退。默认正文范围为公开 HTML、Markdown 和纯文本。
+- 搜索顺序由 `SEARCH_ORDER` 决定，网关轮换各渠道的可用密钥。鉴权失败或收到限流时，先暂停该枚密钥并尝试同渠道的其他密钥。网页优先直接抓取，符合回退条件时可使用 Tavily 或 Exa 的同一密钥池提取正文。默认正文范围为公开 HTML、Markdown 和纯文本。 [渠道配置](./README.md#搜索渠道与多密钥)
 - 普通对话走原路径。参与网页操作的请求保留客户端的流式协议和结束事件。首版可在收齐工具与模型结果后发送流事件；部署说明须写明首个有效输出可能更晚。Codex 先以 Responses 的 HTTP 流式模式或已验证的独立工具地址验收，使用长连接的版本单列验证。
 - 遇到不支持普通工具调用的文本模型，独立 HTTP 搜索与抓取仍可使用。模型对话的自动搜索需上游支持普通工具调用。用户和模型的整段对话不用作搜索渠道请求。
 - 免费额度由各渠道分别维护。网关限制单请求网页操作次数、独立接口每令牌调用频率、耗时及正文体积。失败时保留错误原因；本地缓存与读取来源可按请求标识核查。

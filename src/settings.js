@@ -32,17 +32,34 @@ export function readSettings(env = process.env) {
   const gatewayApiKeys = [...new Set((env.GATEWAY_API_KEYS ?? '').split(',').map((key) => key.trim()).filter(Boolean))];
   if (!gatewayApiKeys.length) throw new Error('请在 GATEWAY_API_KEYS 中配置至少一个网关密钥，多个用英文逗号分隔');
 
-  const searxng = httpUrl('SEARXNG_URL');
-  const searchProviders = {
-    tavily: env.TAVILY_API_KEY?.trim(),
-    brave: env.BRAVE_SEARCH_API_KEY?.trim(),
-    exa: env.EXA_API_KEY?.trim(),
-    searxng,
+  const keys = (name) => [...new Set([env[name + 'S'], env[name]].flatMap((value) => (value ?? '').split(','))
+    .map((key) => key.trim()).filter(Boolean))];
+  const keyPool = (name) => ({ keys: keys(name) });
+  const urlPool = (urlName, keyName) => {
+    const baseUrl = httpUrl(urlName);
+    const credentials = keys(keyName);
+    return { baseUrl, keys: baseUrl ? (credentials.length ? credentials : [null]) : [] };
   };
-  const searchOrder = [...new Set((env.SEARCH_ORDER || 'tavily,brave,exa,searxng')
+  const searchProviders = {
+    tavily: keyPool('TAVILY_API_KEY'),
+    brave: keyPool('BRAVE_SEARCH_API_KEY'),
+    exa: keyPool('EXA_API_KEY'),
+    searxng: urlPool('SEARXNG_URL', 'SEARXNG_TOKEN'),
+    firecrawl: keyPool('FIRECRAWL_API_KEY'),
+    linkup: keyPool('LINKUP_API_KEY'),
+    parallel: keyPool('PARALLEL_API_KEY'),
+    serpsearch: keyPool('SERPSEARCH_API_KEY'),
+    keenable: keyPool('KEENABLE_API_KEY'),
+    outcrawl: keyPool('OUTCRAWL_API_KEY'),
+    tinyfish: keyPool('TINYFISH_API_KEY'),
+    custom: urlPool('CUSTOM_SEARCH_BASE_URL', 'CUSTOM_SEARCH_API_KEY'),
+  };
+  if (!searchProviders.keenable.keys.length && env.KEENABLE_PUBLIC === 'on') searchProviders.keenable.keys.push(null);
+  const supported = Object.keys(searchProviders);
+  const searchOrder = [...new Set((env.SEARCH_ORDER || supported.join(','))
     .split(',').map((name) => name.trim().toLowerCase()).filter(Boolean))];
   if (!searchOrder.length || searchOrder.some((name) => !Object.hasOwn(searchProviders, name))) {
-    throw new Error('SEARCH_ORDER 只接受 tavily、brave、exa、searxng');
+    throw new Error('SEARCH_ORDER 只接受 ' + supported.join('、'));
   }
   const autoSearch = env.SEARCH_AUTO || 'intent';
   if (!['intent', 'always', 'off'].includes(autoSearch)) {
@@ -65,10 +82,9 @@ export function readSettings(env = process.env) {
     maxSearchCalls: integer('MAX_SEARCH_CALLS', 6, 1, 20),
     pageTimeout: integer('FETCH_TIMEOUT_MS', 12_000, 500, 60_000),
     extractFallback: env.FETCH_PROVIDER_FALLBACK === 'on',
-    searchOrder: searchOrder.filter((name) => searchProviders[name]),
+    searchOrder: searchOrder.filter((name) => searchProviders[name].keys.length),
     searchProviders,
     searchCacheMs: integer('SEARCH_CACHE_SECONDS', 300, 0, 3600) * 1000,
-    searxngToken: env.SEARXNG_TOKEN?.trim(),
     directRate: integer('DIRECT_REQUESTS_PER_MINUTE', 60, 1, 6000),
     accessLog: env.ACCESS_LOG !== 'off',
     autoSearch,

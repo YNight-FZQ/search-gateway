@@ -1,12 +1,12 @@
 # New API 搜索与网页正文网关
 
-网关部署在 New API 前面。原模型继续回答，网关用 Tavily、Brave、Exa 或 SearXNG 找来源，再从具体网址读取真实正文。搜索、正文读取分别可用，全部通过 HTTP（超文本传输协议）接口。设计和客户端源码调查见 [DESIGN.md](./DESIGN.md)。
+网关部署在 New API 前面，为模型对话提供联网搜索和网页正文抓取，也支持通过 HTTP（超文本传输协议）接口直接调用。可配置 12 个搜索渠道，每个渠道都支持多枚密钥。 [设计说明](./DESIGN.md)
 
 下载 ZIP 后，在解压目录中按使用说明配置同机部署和客户端接入。[GitHub 版本下载](https://github.com/YNight-FZQ/search-gateway/releases/latest) · [使用说明](./使用说明.md)
 
 ## 同机部署
 
-1. 进入本目录，复制 `.env.example` 为 `.env`。填入网关容器可以访问的 New API 内网地址、`GATEWAY_API_KEYS` 和至少一个搜索渠道。只使用 SearXNG 时填 `SEARXNG_URL`，在该实例启用 JSON（结构化文本）输出，有鉴权时再填 `SEARXNG_TOKEN`。
+1. 进入本目录，复制 `.env.example` 为 `.env`。填入网关容器可以访问的 New API 内网地址、`GATEWAY_API_KEYS` 和至少一个搜索渠道。 [搜索渠道和密钥配置](#搜索渠道与多密钥)
 2. 启动网关。默认监听宿主机 `127.0.0.1:8080`，对外可沿用已有 HTTPS 反向代理。
 
 ```sh
@@ -49,8 +49,8 @@ node --env-file=.env src/main.js
 | --- | --- |
 | `NEW_API_BASE_URL` | 必填。填写可达的 New API 基础地址，末尾 `/v1` 可省略。 |
 | `GATEWAY_API_KEYS` | 必填。填写允许访问网关的完整密钥，多个用英文逗号分隔，例如 `sk-user-a,sk-user-b`。 |
-| `TAVILY_API_KEY`、`BRAVE_SEARCH_API_KEY`、`EXA_API_KEY`、`SEARXNG_URL` | 各渠道单独启用。Tavily、Brave、Exa 的密钥留在网关。 |
-| `SEARCH_ORDER` | `tavily,brave,exa,searxng`。遇到限额、故障或空结果时依次尝试，成功后返回实际渠道。 |
+| 搜索渠道环境变量 | 按需启用，渠道密钥留在服务端。见下节。 |
+| `SEARCH_ORDER` | 按顺序使用配置了凭证或地址的渠道。填写部分渠道时，只尝试所列渠道。 |
 | `SEARCH_AUTO` | `intent` 按明显的网页意图补工具。`always` 主动提供。`off` 仅处理已被客户端声明的可识别工具。每种模式都会遵守 HTTP 工具选择和可识别的禁网要求。 |
 | `UPSTREAM_STREAM` | `auto` 跟随客户端，上游明确要求流式时从普通请求切换。`always` 可用于仅支持流式的 New API 模型渠道。 |
 | `UPSTREAM_TIMEOUT_MS`、`SEARCH_TIMEOUT_MS`、`FETCH_TIMEOUT_MS` | 默认分别为 120 秒、6.5 秒每渠道、12 秒每页。网页期限涵盖解析域名、连接、跳转和读正文。 |
@@ -63,6 +63,32 @@ node --env-file=.env src/main.js
 同时使用模型和网页工具时，把用户已有的 New API 令牌写入列表。模型请求转发原密钥，由 New API 校验和计量。仅调用独立搜索或抓取时，可以配置单独的网关密钥，运行工具无需调用 New API 的模型列表接口。搜索和提取消耗渠道额度，缓存、独立接口限流和 Codex 出处编号按网关密钥隔离。
 
 从旧版升级时先在 `.env` 填入 `GATEWAY_API_KEYS`。新增或移除密钥后，Docker 部署运行 `docker compose up -d --force-recreate search-gateway` 重新加载配置，直接运行 Node.js 时重启进程。网关列表决定独立工具的访问权限。
+
+## 搜索渠道与多密钥
+
+在服务器 `.env` 中给每个渠道填写一枚或多枚密钥，使用英文逗号分隔。原有单数变量，例如 `TAVILY_API_KEY` 和 `SEARXNG_TOKEN`，也会读取并去重。两个变量同时配置时合并使用。
+
+```dotenv
+TAVILY_API_KEYS=你的密钥一,你的密钥二
+BRAVE_SEARCH_API_KEYS=你的另一组密钥一,你的另一组密钥二
+```
+
+| 渠道标识 | 密钥变量 | 其他配置 |
+| --- | --- | --- |
+| `tavily` | `TAVILY_API_KEYS` | [Tavily Search](https://docs.tavily.com/documentation/api-reference/endpoint/search) |
+| `brave` | `BRAVE_SEARCH_API_KEYS` | [Brave Search](https://api-dashboard.search.brave.com/app/documentation/web-search/get-started) |
+| `exa` | `EXA_API_KEYS` | [Exa Search](https://exa.ai/docs/reference/search) |
+| `searxng` | `SEARXNG_TOKENS`，按实例需要配置 | 填 `SEARXNG_URL` 并启用 JSON 输出。[SearXNG](https://docs.searxng.org/dev/search_api.html) |
+| `firecrawl` | `FIRECRAWL_API_KEYS` | [Firecrawl Search](https://docs.firecrawl.dev/api-reference/endpoint/search) |
+| `linkup` | `LINKUP_API_KEYS` | [Linkup Search](https://docs.linkup.so/pages/documentation/endpoints/search/reference) |
+| `parallel` | `PARALLEL_API_KEYS` | 使用带密钥的 REST 搜索接口。[Parallel Search](https://docs.parallel.ai/search/search-quickstart) |
+| `serpsearch` | `SERPSEARCH_API_KEYS` | [SerpSearch](https://serpsearch.com/docs) |
+| `keenable` | `KEENABLE_API_KEYS` | 没有密钥时，可用 `KEENABLE_PUBLIC=on` 开启公开 HTTP 搜索。[Keenable Search](https://docs.keenable.ai/api-reference/search) |
+| `outcrawl` | `OUTCRAWL_API_KEYS` | [Outcrawl 搜索文档](https://outcrawl.ai/docs/search/overview) |
+| `tinyfish` | `TINYFISH_API_KEYS` | [TinyFish Search](https://docs.tinyfish.ai/tinysearch/reference) |
+| `custom` | `CUSTOM_SEARCH_API_KEYS`，按端点需要配置 | 填 `CUSTOM_SEARCH_BASE_URL`，端点需支持 Tavily 兼容的 `POST /search`。 |
+
+未设置 `SEARCH_ORDER` 时，按上表从上到下尝试。使用旧版 `.env` 且此前显式填写了顺序时，把需要启用的渠道标识加入该列表。每个渠道在可用密钥之间轮换，收到鉴权失败或限流时暂停受影响的密钥并优先尝试该渠道的其他密钥。渠道超时、服务故障或没有结果时，继续尝试下一个渠道。Tavily Extract 和 Exa Contents 也使用各自的密钥池。
 
 ## 直接验证两种能力
 
