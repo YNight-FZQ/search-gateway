@@ -22,6 +22,8 @@ const HOP_HEADERS = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-au
 const unpackBody = { gzip: promisify(gunzip), br: promisify(brotliDecompress), deflate: promisify(inflate) };
 const PENDING_LIMIT = 128;
 const PENDING_TTL = 1_800_000;
+const WEB_SOCKET_KEY_PREFIX = 'openai-insecure-api-key.';
+const AUTH_ERROR = '网关密钥缺失或不在允许列表中';
 
 function headerSet(headers) {
   const filtered = { ...headers };
@@ -35,6 +37,13 @@ function upstreamUrl(base, path, query = '') {
   target.pathname = `${base.pathname.replace(/\/$/, '')}${path}`;
   target.search = query;
   return target;
+}
+
+function gatewayUrl(req) {
+  if (!req.url?.startsWith('/')) throw new GatewayError(400, '请求路径无效');
+  const url = new URL('http://gateway.invalid' + req.url);
+  if (ROOT_ALIASES.has(url.pathname)) url.pathname = '/v1' + url.pathname;
+  return url;
 }
 
 function sendJson(res, status, body, headers = {}) {
@@ -76,8 +85,10 @@ function requestHeaders(req, replacement, decoded = false) {
 
 function proxy(req, res, url, signal, timeout, replacement, decoded = false) {
   const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
+  const forwarded = requestHeaders(req, replacement, decoded);
+  delete forwarded['sec-websocket-protocol'];
   return new Promise((resolve, reject) => {
-    const out = send(url, { method: req.method, headers: requestHeaders(req, replacement, decoded), signal }, (incoming) => {
+    const out = send(url, { method: req.method, headers: forwarded, signal }, (incoming) => {
       const headers = headerSet(incoming.headers);
       delete headers['x-web-gateway-id'];
       if (headers['content-type']?.includes('text/event-stream')) headers['x-accel-buffering'] = 'no';
@@ -91,11 +102,7 @@ function proxy(req, res, url, signal, timeout, replacement, decoded = false) {
   });
 }
 
-function relayUpgrade(req, socket, head, settings) {
-  if (!req.url?.startsWith('/') || req.headers.upgrade?.toLowerCase() !== 'websocket') return socket.destroy();
-  const path = new URL(`http://gateway.invalid${req.url}`);
-  const targetPath = ROOT_ALIASES.has(path.pathname) ? `/v1${path.pathname}` : path.pathname;
-  const url = upstreamUrl(settings.newApi, targetPath, path.search);
+function relayUpgrade(req, socket, head, url, timeout) {
   const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
   const failUpgrade = () => socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
   const out = send(url, {
@@ -125,7 +132,7 @@ function relayUpgrade(req, socket, head, settings) {
   });
   out.on('error', failUpgrade);
   socket.on('close', () => out.destroy());
-  out.setTimeout(settings.upstreamTimeout, () => out.destroy());
+  out.setTimeout(timeout, () => out.destroy());
   out.end();
 }
 
@@ -139,14 +146,35 @@ function fetchHeaders(response) {
   return headers;
 }
 
-function incomingToken(req, protocol) {
-  const bearer = /^Bearer\s+(\S+)$/i.exec(String(req.headers.authorization ?? ''))?.[1];
-  const anth = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
-  return protocol === 'messages' ? (anth || bearer) : protocol ? bearer : (bearer || anth);
+function authorizationKey(header) {
+  return typeof header === 'string' ? header.trim().replace(/^Bearer\s+/i, '') : '';
+}
+
+function incomingToken(req, url, upgrade) {
+  const headers = headerSet(req.headers);
+  const apiKey = typeof headers['x-api-key'] === 'string' ? headers['x-api-key'].trim() : '';
+  let token = authorizationKey(headers.authorization);
+  if (directPaths.has(url.pathname)) return token || apiKey;
+
+  // 转发请求沿用 New API 的凭证优先顺序，校验它实际使用的密钥。
+  let path;
+  try { path = decodeURIComponent(url.pathname); }
+  catch { throw new GatewayError(400, '请求路径编码无效'); }
+  if (upgrade) {
+    const protocol = String(headers['sec-websocket-protocol'] ?? '').split(',')
+      .map((part) => part.trim()).find((part) => part.startsWith(WEB_SOCKET_KEY_PREFIX));
+    token = protocol?.slice(WEB_SOCKET_KEY_PREFIX.length) || token;
+  }
+  if (path.includes('/v1/messages') || path.includes('/v1/models')) token = apiKey || token;
+  if (path === '/v1/models' || path.startsWith('/v1/models/') || path.startsWith('/v1beta/models') || path.startsWith('/v1beta/openai/models')) {
+    token = headers['x-goog-api-key'] || url.searchParams.get('key') || token;
+  }
+  if (!token || token === 'midjourney-proxy') token = authorizationKey(headers['mj-api-secret']);
+  return token;
 }
 
 function tokenOwner(token) {
-  return token ? createHash('sha256').update(token.replace(/^sk-/, '')).digest('hex') : '';
+  return token ? createHash('sha256').update(token).digest('hex') : '';
 }
 
 function retryAsStream(status, payload) {
@@ -171,6 +199,7 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport } 
   const searchService = createSearchService(settings, fetchRequest);
   const pages = createPageService(settings, { ...pageTransport, extract: searchService.extract });
   const codexSearch = createCodexSearch(searchService, pages, settings.maxSearchCalls);
+  const allowedOwners = new Set(settings.gatewayApiKeys.map(tokenOwner));
   const quota = new Map();
   const responsePending = new Map();
   function pendingKey(owner, responseId) {
@@ -206,22 +235,12 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport } 
     }
   }
 
-  async function verifySearchToken(req, signal) {
-    const token = incomingToken(req);
-    if (!token) throw new GatewayError(401, '请提供 New API 的访问令牌');
-    const { response, deadline } = await fetchNewApi(upstreamUrl(settings.newApi, '/v1/models'), { headers: { Authorization: 'Bearer ' + token } }, signal);
-    if (!response.ok) await response.body?.cancel();
-    if (response.status === 401 || response.status === 403) throw new GatewayError(response.status, 'New API 拒绝了访问令牌');
-    if (response.status === 429) throw new GatewayError(429, 'New API 令牌验证达到调用限额');
-    if (!response.ok) throw new GatewayError(502, 'New API 令牌验证接口暂不可用');
-    let listing;
-    try { listing = JSON.parse(await responseText(response, 2 * 1024 * 1024, deadline)); }
-    catch (error) {
-      signal.throwIfAborted();
-      if (deadline.aborted) throw new GatewayError(504, '读取 New API 令牌验证结果超时');
-    }
-    if (!Array.isArray(listing?.data) || listing.error) throw new GatewayError(502, 'New API 未返回令牌对应的模型列表');
-    const owner = tokenOwner(token);
+  function authorizedOwner(req, url, upgrade = false) {
+    const owner = tokenOwner(incomingToken(req, url, upgrade));
+    return allowedOwners.has(owner) ? owner : '';
+  }
+
+  function limitDirectRequests(owner) {
     let window = quota.get(owner);
     if (!window || window.until <= Date.now()) {
       window = { count: 0, until: Date.now() + 60_000 };
@@ -230,7 +249,6 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport } 
       if (quota.size > 4096) quota.delete(quota.keys().next().value);
     }
     if (++window.count > settings.directRate) throw new GatewayError(429, '此令牌的独立网页请求已达到每分钟上限');
-    return owner;
   }
 
   async function modelWithSearch(req, res, url, original, plan, owner, signal) {
@@ -336,12 +354,16 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport } 
     const { signal } = stop;
     let protocol;
     try {
-      if (!req.url?.startsWith('/')) throw new GatewayError(400, '请求路径无效');
-      const requestUrl = new URL(`http://gateway.invalid${req.url}`);
-      const path = ROOT_ALIASES.has(requestUrl.pathname) ? `/v1${requestUrl.pathname}` : requestUrl.pathname;
+      const requestUrl = gatewayUrl(req);
+      const path = requestUrl.pathname;
       if (req.method === 'GET' && path === '/healthz') return sendJson(res, 200, { status: 'ok', providers: settings.searchOrder });
       const url = upstreamUrl(settings.newApi, path, requestUrl.search);
+      if (req.method === 'OPTIONS' && req.headers.origin && req.headers['access-control-request-method']) {
+        return await proxy(req, res, url, signal, settings.upstreamTimeout);
+      }
       protocol = MODEL_ENDPOINTS.get(path);
+      const owner = authorizedOwner(req, requestUrl);
+      if (!owner) throw new GatewayError(401, AUTH_ERROR);
       const direct = directPaths.has(path);
       if (req.method !== 'POST' || (!protocol && !direct)) {
         return await proxy(req, res, url, signal, settings.upstreamTimeout);
@@ -363,7 +385,7 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport } 
         return await proxy(req, res, url, signal, settings.upstreamTimeout, raw);
       }
       if (direct) {
-        const owner = await verifySearchToken(req, signal);
+        limitDirectRequests(owner);
         const started = Date.now();
         const observed = {};
         for (const [name, service, method] of [['searchService', searchService, 'search'], ['pages', pages, 'read']]) {
@@ -385,11 +407,9 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport } 
         }
         return sendJson(res, 200, result);
       }
-      const owner = tokenOwner(incomingToken(req, protocol));
       const effective = protocol === 'responses' ? applyPending(body, owner) : body;
       const plan = searchPlan(protocol, effective, settings, owner);
       if (plan?.active) {
-        if (!owner) throw new GatewayError(401, '请提供 New API 的访问令牌');
         return await modelWithSearch(req, res, url, body, plan, owner, signal);
       }
       const modified = Boolean(plan) || effective !== body;
@@ -405,7 +425,14 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport } 
     }
   });
   server.on('upgrade', (req, socket, head) => {
-    try { relayUpgrade(req, socket, head, settings); } catch { socket.destroy(); }
+    try {
+      if (req.headers.upgrade?.toLowerCase() !== 'websocket') return socket.destroy();
+      const url = gatewayUrl(req);
+      if (!authorizedOwner(req, url, true)) {
+        return socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      }
+      return relayUpgrade(req, socket, head, upstreamUrl(settings.newApi, url.pathname, url.search), settings.upstreamTimeout);
+    } catch { socket.destroy(); }
   });
   return server;
 }

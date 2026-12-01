@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { createServer, get } from 'node:http';
+import { createServer, get, request } from 'node:http';
 import { test } from 'node:test';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { createGateway } from '../src/server.js';
@@ -31,12 +31,21 @@ async function fixture(t, overrides = {}) {
   const modelCalls = [];
   const searchCalls = [];
   const pageCalls = [];
+  const upstreamPaths = [];
   const handlerErrors = [];
   const newApi = await local(t, async (req, res) => {
     try {
+      upstreamPaths.push(req.url);
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, { 'access-control-allow-origin': req.headers.origin });
+        return res.end();
+      }
       const token = (req.url === paths.messages ? req.headers['x-api-key'] : '') || req.headers.authorization?.slice(7);
       if (!valid.has(token)) return json(res, { error: { message: '无效令牌' } }, 401);
-      if (req.url === '/v1/models') return json(res, { object: 'list', data: [{ id: 'test-model' }] });
+      if (req.url === '/v1/models') {
+        if (overrides.modelsStatus) return json(res, { error: { message: '模型列表不可用' } }, overrides.modelsStatus);
+        return json(res, { object: 'list', data: [{ id: 'test-model' }] });
+      }
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const raw = Buffer.concat(chunks);
@@ -79,7 +88,8 @@ async function fixture(t, overrides = {}) {
       '<script>脚本不可进入正文</script></article></body></html>');
   });
   const settings = readSettings({
-    NEW_API_BASE_URL: newApi.href, TAVILY_API_KEY: '测试密钥', SEARCH_AUTO: 'off', ACCESS_LOG: 'off',
+    NEW_API_BASE_URL: newApi.href, GATEWAY_API_KEYS: [...valid].join(','),
+    TAVILY_API_KEY: '测试密钥', SEARCH_AUTO: 'off', ACCESS_LOG: 'off',
     FETCH_TIMEOUT_MS: '500', ...overrides.env,
   });
   const gateway = createGateway(settings, {
@@ -122,7 +132,7 @@ async function fixture(t, overrides = {}) {
     if (options.gzip) { headers['content-encoding'] = 'gzip'; data = gzipSync(data); }
     return fetch(origin + path, { method: 'POST', body: data, headers, signal: options.signal });
   }
-  return { modelCalls, searchCalls, pageCalls, post };
+  return { origin, upstreamPaths, modelCalls, searchCalls, pageCalls, post };
 }
 
 function tools(protocol) {
@@ -292,6 +302,108 @@ test('四渠道按序回退、鉴权、冷却、共享同令牌的两种鉴权�
   assert.deepEqual((await (await f.post('/v1/search', cached, { token: 'sk-beta' })).json()).results, []);
   await f.post('/v1/search', { ...b, query: '不同关键词' });
   assert.equal(f.searchCalls.filter(({ url }) => url.hostname === 'api.tavily.com').length, 1);
+});
+
+test('多枚配置密钥可独立使用，搜索和抓取不向 New API 查询模型列表', async (t) => {
+  const f = await fixture(t, {
+    env: { GATEWAY_API_KEYS: ' sk-alpha, web-only ,sk-alpha, ' },
+    modelsStatus: 503,
+  });
+  const rejected = await f.post('/v1/search', { query: '公告' }, { token: 'alpha' });
+  assert.equal(rejected.status, 401);
+  assert.equal(f.searchCalls.length, 0);
+
+  const search = await f.post('/v1/search', { query: '公告' });
+  assert.equal(search.status, 200);
+  assert.equal((await search.json()).results[0].url, ARTICLE);
+  const page = await f.post('/v1/fetch', { url: ARTICLE }, { token: null, anthropic: 'web-only' });
+  assert.equal(page.status, 200);
+  assert.match((await page.json()).content, new RegExp(FACT));
+  assert.deepEqual(f.upstreamPaths, []);
+
+  const models = await fetch(f.origin + '/v1/models', { headers: { Authorization: 'Bearer sk-alpha' } });
+  assert.equal(models.status, 503);
+  assert.deepEqual(f.upstreamPaths, ['/v1/models']);
+});
+
+test('普通转发和网页工具回合统一校验网关密钥', async (t) => {
+  const f = await fixture(t, { env: { GATEWAY_API_KEYS: 'sk-alpha,web-only' } });
+  assert.equal((await f.post(paths.chat, input('chat', '你好'), { token: 'sk-beta' })).status, 401);
+  assert.equal((await f.post(paths.responses, input('responses', '查公告', { tools: tools('responses') }),
+    { token: 'sk-beta' })).status, 401);
+  assert.equal((await f.post(paths.messages, input('messages', '你好'), { anthropic: 'sk-beta' })).status, 401);
+  assert.equal((await fetch(f.origin + '/v1/models?key=sk-beta', {
+    headers: { Authorization: 'Bearer sk-alpha' },
+  })).status, 401);
+  assert.equal((await fetch(f.origin + '/v1/%6dodels?key=sk-beta', {
+    headers: { Authorization: 'Bearer sk-alpha' },
+  })).status, 401);
+  assert.equal((await fetch(f.origin + '/v1/models')).status, 401);
+  assert.equal((await fetch(f.origin + '/healthz')).status, 200);
+  assert.deepEqual(f.upstreamPaths, []);
+  assert.deepEqual(f.searchCalls, []);
+
+  const preflight = await fetch(f.origin + paths.chat, {
+    method: 'OPTIONS', headers: { Origin: 'https://client.example.org', 'Access-Control-Request-Method': 'POST' },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal((await f.post(paths.chat, input('chat', '你好'))).status, 200);
+  assert.equal(f.modelCalls[0].headers.authorization, 'Bearer sk-alpha');
+  const upstreamRejected = await f.post(paths.chat, input('chat', '你好'), { token: 'web-only' });
+  assert.equal(upstreamRejected.status, 401);
+  assert.equal((await upstreamRejected.json()).error.message, '无效令牌');
+});
+
+test('WebSocket 握手在转发前校验实际使用的密钥', async (t) => {
+  const upstreamCalls = [];
+  const upstream = createServer();
+  upstream.on('upgrade', (req, socket) => {
+    upstreamCalls.push(req.headers['sec-websocket-protocol']);
+    socket.end('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => upstream.close());
+  const gateway = createGateway(readSettings({
+    NEW_API_BASE_URL: 'http://127.0.0.1:' + upstream.address().port, GATEWAY_API_KEYS: 'sk-alpha',
+  }));
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => gateway.close());
+
+  function handshake(headers = {}) {
+    return new Promise((resolve, reject) => {
+      const req = request('http://127.0.0.1:' + gateway.address().port + '/v1/responses', {
+        headers: { Connection: 'Upgrade', Upgrade: 'websocket', ...headers },
+      }, (response) => {
+        response.resume();
+        resolve(response.statusCode);
+      });
+      req.on('upgrade', (response, socket) => {
+        socket.destroy();
+        resolve(response.statusCode);
+      });
+      req.on('error', reject);
+      req.setTimeout(1500, () => req.destroy(new Error('WebSocket 验收超时')));
+      req.end();
+    });
+  }
+
+  assert.equal(await handshake(), 401);
+  assert.equal(await handshake({
+    Authorization: 'Bearer sk-alpha',
+    'Sec-WebSocket-Protocol': 'responses, openai-insecure-api-key.sk-beta',
+  }), 401);
+  assert.deepEqual(upstreamCalls, []);
+  const protocols = 'responses, openai-insecure-api-key.sk-alpha';
+  assert.equal(await handshake({ 'Sec-WebSocket-Protocol': protocols }), 101);
+  assert.deepEqual(upstreamCalls, [protocols]);
+});
+
+test('缺少网关密钥时启动配置报错', () => {
+  const env = { NEW_API_BASE_URL: 'http://new-api:3000' };
+  assert.throws(() => readSettings(env), /GATEWAY_API_KEYS/);
+  assert.throws(() => readSettings({ ...env, GATEWAY_API_KEYS: ' , , ' }), /GATEWAY_API_KEYS/);
 });
 
 test('独立抓取校验 DNS 和每次重定向，格式、真实时限、解压大小和错误结果', async (t) => {

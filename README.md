@@ -6,7 +6,7 @@
 
 ## 同机部署
 
-1. 进入本目录，复制 `.env.example` 为 `.env`。填入网关容器可以访问的 New API 内网地址和至少一个搜索渠道。只使用 SearXNG 时填 `SEARXNG_URL`，在该实例启用 JSON（结构化文本）输出，有鉴权时再填 `SEARXNG_TOKEN`。
+1. 进入本目录，复制 `.env.example` 为 `.env`。填入网关容器可以访问的 New API 内网地址、`GATEWAY_API_KEYS` 和至少一个搜索渠道。只使用 SearXNG 时填 `SEARXNG_URL`，在该实例启用 JSON（结构化文本）输出，有鉴权时再填 `SEARXNG_TOKEN`。
 2. 启动网关。默认监听宿主机 `127.0.0.1:8080`，对外可沿用已有 HTTPS 反向代理。
 
 ```sh
@@ -48,20 +48,25 @@ node --env-file=.env src/main.js
 | 环境变量 | 默认值与行为 |
 | --- | --- |
 | `NEW_API_BASE_URL` | 必填。填写可达的 New API 基础地址，末尾 `/v1` 可省略。 |
+| `GATEWAY_API_KEYS` | 必填。填写允许访问网关的完整密钥，多个用英文逗号分隔，例如 `sk-user-a,sk-user-b`。 |
 | `TAVILY_API_KEY`、`BRAVE_SEARCH_API_KEY`、`EXA_API_KEY`、`SEARXNG_URL` | 各渠道单独启用。Tavily、Brave、Exa 的密钥留在网关。 |
 | `SEARCH_ORDER` | `tavily,brave,exa,searxng`。遇到限额、故障或空结果时依次尝试，成功后返回实际渠道。 |
 | `SEARCH_AUTO` | `intent` 按明显的网页意图补工具。`always` 主动提供。`off` 仅处理已被客户端声明的可识别工具。每种模式都会遵守 HTTP 工具选择和可识别的禁网要求。 |
 | `UPSTREAM_STREAM` | `auto` 跟随客户端，上游明确要求流式时从普通请求切换。`always` 可用于仅支持流式的 New API 模型渠道。 |
 | `UPSTREAM_TIMEOUT_MS`、`SEARCH_TIMEOUT_MS`、`FETCH_TIMEOUT_MS` | 默认分别为 120 秒、6.5 秒每渠道、12 秒每页。网页期限涵盖解析域名、连接、跳转和读正文。 |
 | `FETCH_PROVIDER_FALLBACK` | 默认 `off`。设置 `on` 后，符合条件的直接抓取失败可以尝试已启用的 Tavily Extract 或 Exa Contents。 |
-| `SEARCH_CACHE_SECONDS`、`MAX_SEARCH_CALLS`、`DIRECT_REQUESTS_PER_MINUTE` | 默认缓存 300 秒，每个模型或批量请求最多 6 次网页操作，一个 New API 令牌每分钟最多 60 次独立请求。 |
+| `SEARCH_CACHE_SECONDS`、`MAX_SEARCH_CALLS`、`DIRECT_REQUESTS_PER_MINUTE` | 默认缓存 300 秒，每个模型或批量请求最多 6 次网页操作，每枚网关密钥每分钟最多 60 次独立请求。 |
 | `MAX_BODY_MB`、`ACCESS_LOG` | 默认 32 MiB（兆字节）。日志记录请求编号、动作、渠道、状态和耗时。`ACCESS_LOG=off` 可关闭访问日志。 |
 
-独立路由逐次调用 New API 的 `/v1/models` 校验令牌。配置 New API 令牌 IP（互联网协议地址）白名单时，应允许 New API 实际看到的内部验证连接地址。模型调用沿用 New API 原令牌，仍由 New API 计量。搜索和提取消耗相应渠道的额度。搜索摘要、正文缓存及 Codex 出处编号按令牌隔离，进程重启后需重新检索旧编号。
+网关按 `GATEWAY_API_KEYS` 在本地校验请求。使用完整密钥，保留实际的 `sk-` 前缀。常规模型请求、独立工具接口及 WebSocket 握手都需要匹配，缺少或未配置在列表中的密钥返回 `401`。`GET /healthz` 和浏览器跨域预检可直接访问。
+
+同时使用模型和网页工具时，把用户已有的 New API 令牌写入列表。模型请求转发原密钥，由 New API 校验和计量。仅调用独立搜索或抓取时，可以配置单独的网关密钥，运行工具无需调用 New API 的模型列表接口。搜索和提取消耗渠道额度，缓存、独立接口限流和 Codex 出处编号按网关密钥隔离。
+
+从旧版升级时先在 `.env` 填入 `GATEWAY_API_KEYS`。新增或移除密钥后，Docker 部署运行 `docker compose up -d --force-recreate search-gateway` 重新加载配置，直接运行 Node.js 时重启进程。网关列表决定独立工具的访问权限。
 
 ## 直接验证两种能力
 
-先将 `NEW_API_TOKEN` 设为有权访问当前 New API 的令牌。下例查询词用于测试渠道，固定网址用于独立测试正文。如果直接访问可用，抓取结果会包含网页标题、正文和最终网址。
+先将示例变量 `NEW_API_TOKEN` 设为写入 `GATEWAY_API_KEYS` 的一枚密钥。下例查询词用于测试渠道，固定网址用于独立测试正文。如果直接访问可用，抓取结果会包含网页标题、正文和最终网址。
 
 ```sh
 curl -fsS http://127.0.0.1:8080/v1/search \
@@ -87,7 +92,7 @@ curl -fsS http://127.0.0.1:8080/v1/fetch \
 
 ## 九个客户端
 
-表中以 `https://gateway.example.org` 代表反向代理入口，以 New API 的模型标识和令牌登录。要让网关在模型回合执行网页工具，所用上游模型及渠道必须支持普通函数调用。
+表中以 `https://gateway.example.org` 代表反向代理入口。使用 New API 的模型标识及已加入 `GATEWAY_API_KEYS` 的 New API 令牌。要让网关在模型回合执行网页工具，所用上游模型及渠道必须支持普通函数调用。
 
 | 客户端 | 接入方式 |
 | --- | --- |

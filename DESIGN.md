@@ -32,7 +32,7 @@
 | `/v1/alpha/search` | 兼容 Codex 的搜索、打开、跟随编号链接和页内查找。将搜索出处、页面行号和页面内链接编号关联，供后续调用使用。 |
 | `/v1/tools/search`、`/v1/tools/fetch` | 兼容 DSH 选择 DeepSeek Search/Fetch API 时的独立请求。New API 当前源码也转发这两个接口，实际部署版本需核对。[New API 处理器](https://github.com/QuantumNous/new-api/blob/04dfcbb71/relay/deepseek_tools_handler.go) |
 | `/coding/v1/search`、`/coding/v1/fetch` | 供 Kimi 两个可配置服务使用。搜索返回 `search_results` 数组，抓取返回 `text/markdown` 正文。 |
-| `/v1/search`、`/v1/fetch` | 统一的搜索与抓取 HTTP 接口，用于部署验收或直接调用。请求沿用 New API 令牌。 |
+| `/v1/search`、`/v1/fetch` | 统一的搜索与抓取 HTTP 接口，用于部署验收或直接调用。网关按本地密钥列表验证访问。 |
 
 ## 两个执行过程
 
@@ -53,7 +53,7 @@
 
 ## 实现交接
 
-交付一个独立目录中的 Node.js 网关，和现有 New API 在同一服务器运行。启动需要一个可以从网关容器访问的 New API 内部地址；搜索渠道可以只配置其中一个。SearXNG 填实例地址并启用 JSON 输出，实例有鉴权时再填凭证。用户的 New API 令牌用于模型请求和独立接口鉴权，搜索渠道密钥仅保存在网关。网关使用普通 HTTPS 调用搜索和提取服务，整个方案无需 MCP。保留两个参考仓库的原样。
+交付一个独立目录中的 Node.js 网关，和现有 New API 在同一服务器运行。部署时配置网关可访问的 New API 内部地址、`GATEWAY_API_KEYS` 和至少一个搜索渠道。SearXNG 填实例地址并启用 JSON 输出，实例有鉴权时再填凭证。网关在本地按完整密钥匹配，允许配置多枚，通常沿用用户的 New API 令牌。独立工具校验通过后直接执行。模型请求带原密钥转发，由 New API 计量。搜索渠道密钥仅保存在网关，网关使用普通 HTTPS 调用搜索和提取服务，整个方案无需 MCP。
 
 ### 一条对话怎样走完
 

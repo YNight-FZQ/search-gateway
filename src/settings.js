@@ -29,6 +29,9 @@ export function readSettings(env = process.env) {
   if (!newApi) throw new Error('请设置 NEW_API_BASE_URL');
   newApi.pathname = newApi.pathname.replace(/\/v1$/, '');
 
+  const gatewayApiKeys = [...new Set((env.GATEWAY_API_KEYS ?? '').split(',').map((key) => key.trim()).filter(Boolean))];
+  if (!gatewayApiKeys.length) throw new Error('请在 GATEWAY_API_KEYS 中配置至少一个网关密钥，多个用英文逗号分隔');
+
   const searxng = httpUrl('SEARXNG_URL');
   const searchProviders = {
     tavily: env.TAVILY_API_KEY?.trim(),
@@ -52,6 +55,7 @@ export function readSettings(env = process.env) {
 
   return {
     newApi,
+    gatewayApiKeys,
     port: integer('PORT', 8080, 1, 65535),
     host: env.HOST || '0.0.0.0',
     upstreamTimeout: integer('UPSTREAM_TIMEOUT_MS', 120_000, 1000, 600_000),
