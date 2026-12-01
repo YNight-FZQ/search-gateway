@@ -19,6 +19,8 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 `NEW_API_BASE_URL` 默认走 `http://host.docker.internal:3000`。若 New API 在另一个容器中，两个服务应接入同一个 Docker 网络，地址填写例如 `http://new-api:3000`。Docker 桥接模式下，宿主机只绑定 `127.0.0.1` 的 New API 端口无法通过宿主机网关地址访问。两种拓扑都要避免把 `NEW_API_BASE_URL` 填为已指向搜索网关的公网域名。
 
+只想开放一个公网入口时，按同域名模式把整个站点转发到网关。 [New API 后台和私网部署](#同域名访问-new-api-后台)
+
 将需要网关处理的 `/v1/` 和 `/coding/v1/` 交给网关，将站点其余路径交给原 New API。下面的 Nginx 示例用于 HTTP 模型、搜索和阅读。
 
 ```nginx
@@ -52,6 +54,8 @@ node --experimental-sqlite --env-file=.env src/main.js
 | 环境变量 | 默认值与行为 |
 | --- | --- |
 | `NEW_API_BASE_URL` | 必填。填写可达的 New API 基础地址，末尾 `/v1` 可省略。 |
+| `NEW_API_WEB_PROXY` | 默认 `off`。设置 `on` 后，网关同域名提供 New API 页面、静态资源和后台接口。 |
+| `NEW_API_PUBLIC_URL` | 同域名模式使用的公开源地址，例如 `https://gateway.example.org`。填写协议、域名和可选端口。 |
 | `GATEWAY_API_KEYS` | 环境变量配置模式下必填。填写允许访问网关的完整密钥，多个用英文逗号分隔，例如 `sk-user-a,sk-user-b`。后台启用时可从空列表开始添加。 |
 | `GATEWAY_ADMIN_KEY` | 可选。填写独立的管理员密钥以启用 `/gateway-admin`，可用 `openssl rand -hex 32` 生成。 |
 | `GATEWAY_DATA_DIR` | 持久化配置目录。Node.js 直接运行时默认 `.gateway-data`，Compose 使用 `/app/data` 上的 `gateway-data` 数据卷。 |
@@ -82,6 +86,49 @@ node --experimental-sqlite --env-file=.env src/main.js
 搜索渠道页可启停和排序 12 个渠道，管理每个渠道的多枚密钥，并单独测试已保存的密钥。网关密钥页可新增、替换、停用和删除客户端密钥，也可分配查看上游额度的权限。客户端密钥用于模型调用时，要与实际 New API 令牌匹配。
 
 后台初次启动时把环境变量里的渠道、密钥和权限导入 SQLite。数据库 `gateway.sqlite` 成为这部分配置的来源。升级时保留 `gateway-data` 数据卷。移除 `GATEWAY_ADMIN_KEY` 可关闭后台入口。数据库保存渠道密钥原值和客户端密钥校验指纹。管理查询只返回脱敏值，浏览器把管理员密钥保留在当前页面内存中，刷新页面后重新登录。
+
+## 同域名访问 New API 后台
+
+切换整个公网域名前，先核对原生接口鉴权和媒体链接。 [同域名路由说明](./同域名路由说明.md)
+
+启用网页代理后，同一个公网域名提供以下入口。
+
+| 访问地址 | 用途 |
+| --- | --- |
+| `https://gateway.example.org` | 打开 New API 自己的首页，使用 New API 账号登录。 |
+| `https://gateway.example.org/gateway-admin` | 打开搜索网关后台，使用 `GATEWAY_ADMIN_KEY` 登录。 |
+| `https://gateway.example.org/v1` | 客户端模型接口，使用网关配置的客户端密钥。 |
+
+把这三个环境变量填入网关的 `.env`。`new-api` 是共享 Docker 网络中的 New API 服务名，公网域名指向网关。
+
+```dotenv
+NEW_API_WEB_PROXY=on
+NEW_API_BASE_URL=http://new-api:3000
+NEW_API_PUBLIC_URL=https://gateway.example.org
+```
+
+将公网 HTTPS 站点的 `location /` 全部反向代理到网关。下面的 `map` 放在 Nginx 的 `http` 配置中，`location` 放在该域名的 `server` 配置中。
+
+```nginx
+map $http_upgrade $gateway_connection {
+    default upgrade;
+    '' close;
+}
+
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $gateway_connection;
+    proxy_buffering off;
+    proxy_read_timeout 900s;
+    client_max_body_size 32m;
+}
+```
+
+两个容器加入同一 Docker 网络后，New API 的 3000 端口可仅供内部使用。确认网关能打开页面并完成登录，再移除 New API 的宿主机端口发布和原有公网入口。启用安全会话 Cookie 时，把网关的公网源地址填入 New API 的 `SESSION_COOKIE_TRUSTED_URL`。使用 OAuth（第三方登录）时，把 New API 的站点地址改成网关域名，第三方回调 URL 使用该域名和相应的回调路径。 [Docker 网络说明](https://docs.docker.com/compose/how-tos/networking/) · [New API 登录配置](https://docs.newapi.ai/en/docs/guide/feature-guide/system-settings/settings-auth)
 
 ## 搜索渠道与多密钥
 

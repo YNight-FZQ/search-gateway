@@ -32,6 +32,10 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
   const newApi = httpUrl('NEW_API_BASE_URL');
   if (!newApi) throw new Error('请设置 NEW_API_BASE_URL');
   newApi.pathname = newApi.pathname.replace(/\/v1$/, '');
+  const newApiWebProxy = env.NEW_API_WEB_PROXY || 'off';
+  if (!['on', 'off'].includes(newApiWebProxy)) throw new Error('NEW_API_WEB_PROXY 只接受 on、off');
+  const newApiPublicUrl = httpUrl('NEW_API_PUBLIC_URL');
+  if (newApiPublicUrl && newApiPublicUrl.pathname !== '/') throw new Error('NEW_API_PUBLIC_URL 仅填写公网协议、域名和端口');
 
   const adminKey = env.GATEWAY_ADMIN_KEY?.trim() || '';
   if (adminKey && !/^[!-~]{1,512}$/.test(adminKey)) throw new Error('GATEWAY_ADMIN_KEY 须为 1 至 512 个无空格的 ASCII 字符');
@@ -95,6 +99,8 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
 
   return {
     newApi,
+    newApiWebProxy: newApiWebProxy === 'on',
+    newApiPublicUrl,
     adminKey,
     gatewayApiKeys,
     mcpEnabled: mcpEnabled === 'on',

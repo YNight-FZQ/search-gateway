@@ -386,6 +386,99 @@ test('普通转发和网页工具回合统一校验网关密钥', async (t) => {
   assert.equal((await upstreamRejected.json()).error.message, '无效令牌');
 });
 
+test('同域名代理 New API 页面、资源和会话，模型和网关后台使用各自鉴权', async (t) => {
+  const publicOrigin = 'https://gateway.example.org';
+  const recorded = [];
+  const upstream = await local(t, async (req, res) => {
+    recorded.push({ path: req.url, headers: req.headers });
+    if (req.url === '/api/user/login') {
+      assert.equal(req.headers.origin, publicOrigin);
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()), { username: '测试账户', password: '测试输入' });
+      res.setHeader('Set-Cookie', ['session=fixture; Path=/; HttpOnly', 'refresh=fixture; Path=/api/user/auth; Secure; HttpOnly']);
+      return json(res, { success: true });
+    }
+    if (req.url === '/api/user/self') {
+      if (req.headers.cookie !== 'session=fixture') return json(res, { success: false, message: '请先登录' }, 403);
+      return json(res, { success: true, data: { role: '测试管理员' } });
+    }
+    if (req.url === '/api/redirect') {
+      res.writeHead(302, { Location: new URL('/sign-in?next=%2Fdashboard#login', upstream).href });
+      return res.end();
+    }
+    if (req.url === '/api/oauth/fixture') {
+      res.writeHead(302, { Location: 'https://identity.example.org/authorize' });
+      return res.end();
+    }
+    if (req.url === '/pg/chat/completions') {
+      req.resume();
+      return json(res, { success: req.headers.cookie === 'session=fixture' });
+    }
+    if (req.url === '/v1/models') return json(res, { data: [{ id: 'test-model' }] });
+    if (req.url === '/static/js/index.js') {
+      res.writeHead(200, { 'Content-Type': 'text/javascript' });
+      return res.end('/* 测试后台资源 */');
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end('New API 后台测试页面');
+  });
+  const settings = readSettings({ NEW_API_BASE_URL: upstream.href, NEW_API_WEB_PROXY: 'on', NEW_API_PUBLIC_URL: publicOrigin,
+    GATEWAY_API_KEYS: 'sk-test-model', ACCESS_LOG: 'off' });
+  const server = createGateway(settings);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const gateway = 'http://127.0.0.1:' + server.address().port;
+  const browse = (path, init) => fetch(gateway + path, init);
+  const html = { headers: { Accept: 'text/html' } };
+
+  for (const path of ['/', '/sign-in', '/console', '/dashboard', '/models', '/system-settings/site']) {
+    assert.equal(await (await browse(path, html)).text(), 'New API 后台测试页面');
+  }
+  const staticJs = await browse('/static/js/index.js');
+  assert.match(staticJs.headers.get('content-type'), /javascript/);
+  assert.match(await staticJs.text(), /测试后台资源/);
+
+  const login = await browse('/api/user/login', { method: 'POST', headers: {
+    Origin: publicOrigin, 'Content-Type': 'application/json', 'X-Forwarded-Host': 'unexpected.example.org',
+    'X-Forwarded-Proto': 'http', Forwarded: 'host=unexpected.example.org',
+  }, body: JSON.stringify({ username: '测试账户', password: '测试输入' }) });
+  assert.deepEqual(login.headers.getSetCookie(), ['session=fixture; Path=/; HttpOnly', 'refresh=fixture; Path=/api/user/auth; Secure; HttpOnly']);
+  assert.equal(recorded.at(-1).headers.host, 'gateway.example.org');
+  assert.equal(recorded.at(-1).headers['x-forwarded-host'], 'gateway.example.org');
+  assert.equal(recorded.at(-1).headers['x-forwarded-proto'], 'https');
+  assert.equal(recorded.at(-1).headers.forwarded, undefined);
+
+  assert.equal((await browse('/api/user/self')).status, 403);
+  const session = { Cookie: 'session=fixture', 'New-Api-User': '7' };
+  assert.equal((await (await browse('/api/user/self', { headers: session })).json()).data.role, '测试管理员');
+  assert.equal(recorded.at(-1).headers['new-api-user'], '7');
+  const playground = await browse('/pg/chat/completions', { method: 'POST', headers: session, body: '{}' });
+  assert.equal((await playground.json()).success, true);
+
+  const redirect = { redirect: 'manual' };
+  assert.equal((await browse('/api/redirect', redirect)).headers.get('location'), '/sign-in?next=%2Fdashboard#login');
+  assert.equal((await browse('/api/oauth/fixture', redirect)).headers.get('location'), 'https://identity.example.org/authorize');
+
+  const count = recorded.length;
+  assert.equal((await browse('/models', { headers: { Accept: 'application/json' } })).status, 401);
+  assert.equal((await browse('/v1/models', html)).status, 401);
+  assert.equal((await browse('/v1/chat/completions', { method: 'POST', headers: session, body: '{}' })).status, 401);
+  assert.equal((await browse('/console/mj/image/example', html)).status, 401);
+  assert.equal((await browse('/gateway-admin')).status, 404);
+  assert.equal(recorded.length, count);
+  assert.equal((await (await browse('/models', { headers: { Authorization: 'Bearer sk-test-model' } })).json()).data[0].id, 'test-model');
+  assert.equal(recorded.at(-1).path, '/v1/models');
+});
+
+test('New API 网页代理默认关闭', async (t) => {
+  const f = await fixture(t);
+  assert.equal((await fetch(f.origin + '/dashboard', { headers: { Accept: 'text/html' } })).status, 401);
+  assert.equal((await fetch(f.origin + '/api/user/login', { method: 'POST' })).status, 401);
+  assert.deepEqual(f.upstreamPaths, []);
+});
+
 test('MCP 默认关闭，启用后校验网关令牌和浏览器来源', async (t) => {
   const defaults = await fixture(t);
   const list = { id: 1, method: 'tools/list' };

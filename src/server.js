@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { isIP } from 'node:net';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { brotliDecompress, gunzip, inflate } from 'node:zlib';
@@ -9,6 +10,7 @@ import { createCodexSearch } from './codex-search.js';
 import { materializeConfiguration, tokenOwner } from './configuration.js';
 import { abortable, responseText } from './io.js';
 import { MCP_PATH, serveMcp } from './mcp.js';
+import { isNewApiWebRequest, newApiWebLocation, setNewApiWebHeaders } from './new-api-web.js';
 import { allCalls, continueModel, createExecution, finishReply, searchPlan, totalUsage } from './protocols.js';
 import { directPaths, directResult } from './direct.js';
 import { createPageService } from './pages.js';
@@ -44,10 +46,10 @@ function upstreamUrl(base, path, query = '') {
   return target;
 }
 
-function gatewayUrl(req) {
+function gatewayUrl(req, web = false) {
   if (!req.url?.startsWith('/')) throw new GatewayError(400, '请求路径无效');
   const url = new URL('http://gateway.invalid' + req.url);
-  if (ROOT_ALIASES.has(url.pathname)) url.pathname = '/v1' + url.pathname;
+  if (ROOT_ALIASES.has(url.pathname) && !(web && isNewApiWebRequest(req, url.pathname))) url.pathname = '/v1' + url.pathname;
   return url;
 }
 
@@ -88,15 +90,24 @@ function requestHeaders(req, replacement, decoded = false) {
   return headers;
 }
 
-function proxy(req, res, url, signal, timeout, replacement, decoded = false) {
+function proxy(req, res, url, signal, timeout, { replacement, decoded = false, web } = {}) {
   const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
   const forwarded = requestHeaders(req, replacement, decoded);
   delete forwarded['sec-websocket-protocol'];
+  const options = { method: req.method, headers: forwarded, signal };
+  if (web) {
+    setNewApiWebHeaders(forwarded, req, web.newApiPublicUrl);
+    if (url.protocol === 'https:') {
+      const host = url.hostname.replace(/^\[|\]$/g, '');
+      options.servername = isIP(host) ? '' : host;
+    }
+  }
   return new Promise((resolve, reject) => {
-    const out = send(url, { method: req.method, headers: forwarded, signal }, (incoming) => {
+    const out = send(url, options, (incoming) => {
       const headers = headerSet(incoming.headers);
       delete headers['x-web-gateway-id'];
       if (headers['content-type']?.includes('text/event-stream')) headers['x-accel-buffering'] = 'no';
+      if (web && headers.location) headers.location = newApiWebLocation(headers.location, url, web.newApi);
       res.writeHead(incoming.statusCode, headers);
       pipeline(incoming, res).then(resolve, reject);
     });
@@ -374,7 +385,7 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
     const { signal } = stop;
     let protocol;
     try {
-      const requestUrl = gatewayUrl(req);
+      const requestUrl = gatewayUrl(req, settings.newApiWebProxy);
       const path = requestUrl.pathname;
       if (isAdminPath(path)) {
         if (!admin) throw new GatewayError(404, '管理后台尚未启用');
@@ -393,6 +404,9 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
         });
       }
       const url = upstreamUrl(settings.newApi, path, requestUrl.search);
+      if (settings.newApiWebProxy && isNewApiWebRequest(req, path)) {
+        return await proxy(req, res, url, signal, settings.upstreamTimeout, { web: settings });
+      }
       if (req.method === 'OPTIONS' && req.headers.origin && req.headers['access-control-request-method']) {
         return await proxy(req, res, url, signal, settings.upstreamTimeout);
       }
@@ -417,7 +431,7 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
       try { body = JSON.parse(decoded); } catch { /* 常规模型请求由 New API 返回原始参数错误。 */ }
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         if (direct) throw new GatewayError(400, '搜索请求体必须是 JSON 对象');
-        return await proxy(req, res, url, signal, settings.upstreamTimeout, raw);
+        return await proxy(req, res, url, signal, settings.upstreamTimeout, { replacement: raw });
       }
       if (direct) {
         limitDirectRequests(owner);
@@ -452,7 +466,7 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
       const modified = Boolean(plan) || effective !== body;
       const data = modified ? Buffer.from(JSON.stringify(plan?.request ?? effective)) : raw;
       if (data.length > settings.bodyLimit) throw new GatewayError(413, '加上工具结果后的模型请求超过网关限制');
-      return await proxy(req, res, url, signal, settings.upstreamTimeout, data, modified);
+      return await proxy(req, res, url, signal, settings.upstreamTimeout, { replacement: data, decoded: modified });
     } catch (error) {
       if (signal.aborted || res.destroyed) return;
       if (res.headersSent) return res.destroy();
