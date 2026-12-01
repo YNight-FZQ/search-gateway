@@ -53,6 +53,8 @@ node --experimental-sqlite --env-file=.env src/main.js
 
 ### 配置项
 
+所有环境变量的默认值、取值范围、密钥别名和生效方式见[环境变量配置说明](./环境变量说明.md)。
+
 | 环境变量 | 默认值与行为 |
 | --- | --- |
 | `NEW_API_BASE_URL` | 必填。填写可达的 New API 基础地址，末尾 `/v1` 可省略。 |
