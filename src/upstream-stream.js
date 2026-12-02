@@ -21,7 +21,7 @@ async function* events(response, limit, signal) {
     if (!value || typeof value !== 'object') throw invalid();
     if (value.type === 'error' || event === 'error' || (value.error && !value.type && !value.choices)) {
       const type = value.error?.type ?? value.code;
-      throw new GatewayError(type === 'rate_limit_error' ? 429 : 502, 'New API 在模型流中返回了错误');
+      throw new GatewayError(type === 'rate_limit_error' ? 429 : 502, 'New API 在模型流中返回了错误', undefined, 'upstream_stream_error');
     }
     return value.type ? value : { ...value, type: event };
   };

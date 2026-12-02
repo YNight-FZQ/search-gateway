@@ -8,7 +8,7 @@ export function cacheOnly(mode) {
   throw new GatewayError(400, 'external_web_access 仅接受布尔值或 live、cached、indexed');
 }
 
-export function createCodexSearch(searchService, pages, maxCalls) {
+export function createCodexSearch(maxCalls) {
   const refs = new Map();
   let turn = randomInt(10_000, 900_000_000);
   function remember(id, owner, value) {
@@ -19,7 +19,7 @@ export function createCodexSearch(searchService, pages, maxCalls) {
     const ref = refs.get(id);
     return ref?.owner === owner && ref.expires > Date.now() ? ref : null;
   }
-  return async function codexSearch(body, owner, signal, observe) {
+  return async function codexSearch(body, owner, signal, { searchService, pages }) {
     const commands = body.commands ?? {};
     const settings = body.settings ?? {};
     if (typeof commands !== 'object' || Array.isArray(commands) || typeof settings !== 'object' || Array.isArray(settings)) {
@@ -49,8 +49,7 @@ export function createCodexSearch(searchService, pages, maxCalls) {
       try {
         if (kind.endsWith('query')) {
           const allow = restrictDomains(options.allow, entry?.domains);
-          const hitList = await searchService.search(entry?.q, { ...options, allow, recency: entry?.recency,
-            observe: observe ? (provider, elapsed, status) => observe('搜索尝试', provider, elapsed, status) : undefined }, signal);
+          const hitList = await searchService.search(entry?.q, { ...options, allow, recency: entry?.recency }, signal);
           const prefix = 'turn' + turn++ + 'search';
           const hits = hitList.results.map((hit, index) => {
             const id = prefix + index;
@@ -67,15 +66,7 @@ export function createCodexSearch(searchService, pages, maxCalls) {
         if (kind === 'find' && (typeof entry.pattern !== 'string' || !entry.pattern.trim() || entry.pattern.length > 400)) {
           throw new GatewayError(400, '页内查找文字须为 1 至 400 个字符');
         }
-        const started = Date.now();
-        let page;
-        try {
-          page = await pages.read(url, options, signal);
-          observe?.('网页正文', page.provider, Date.now() - started, page.cached ? '缓存' : '成功');
-        } catch (error) {
-          observe?.('网页正文', null, Date.now() - started, error.status ?? '失败');
-          throw error;
-        }
+        const page = await pages.read(url, options, signal);
         const id = 'turn' + turn++ + 'view0';
         remember(id, owner, { url: page.url, links: page.links });
         if (ref && kind !== 'click') remember(entry.ref_id, owner, { url: page.url, links: page.links });

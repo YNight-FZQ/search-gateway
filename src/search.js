@@ -1,5 +1,6 @@
-import { domainList, matchesDomain, publicTarget } from './pages.js';
 import { abortable, responseText } from './io.js';
+import { errorFields } from './logger.js';
+import { domainList, matchesDomain, publicTarget } from './pages.js';
 import { extractAdapters, searchAdapters } from './search-providers.js';
 import { GatewayError } from './settings.js';
 
@@ -89,48 +90,64 @@ export function createSearchService(settings, fetchRequest = fetch, usage) {
     } else {
       response.body?.cancel().catch(() => {});
     }
-    const error = new GatewayError(status, '搜索渠道暂不可用');
+    const error = new GatewayError(status, '搜索渠道暂不可用', undefined, 'provider_http_error');
+    if (status !== response.status) error.upstreamStatus = response.status;
     error.retryMs = retryDelay(response.headers.get('retry-after'));
     throw error;
   }
 
-  async function usePool(name, pool, signal, attempt, { observe, owner } = {}) {
+  async function usePool(name, pool, signal, attempt, { observe, owner, operation = 'search' } = {}) {
     const { entries, next } = pool;
     // 先推进起始位置，使同时到达的搜索从不同密钥开始。
     pool.next = (next + 1) % entries.length;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(settings.searchTimeout)]);
     let limited = false;
+    let attempts = 0;
     for (let offset = 0; offset < entries.length && !deadline.aborted; offset++) {
       const index = (next + offset) % entries.length;
       const entry = entries[index];
-      if (entry.readyAt > Date.now()) {
+      const started = Date.now();
+      const keySlot = entry.key ? index + 1 : null;
+      if (entry.readyAt > started) {
         limited ||= entry.limited;
+        observe?.({ event: 'provider.key_skipped', operation, provider: name, key_slot: keySlot,
+          cooldown_ms: entry.readyAt - started });
         continue;
       }
-      const started = Date.now();
+      attempts++;
       try {
         const value = await attempt((url, init) => get(name, url, init, deadline, owner, entry.key), entry.key);
-        entry.lastStatus = Array.isArray(value) && !value.length ? '空结果' : '成功';
+        const empty = Array.isArray(value) ? !value.length : operation === 'extract' &&
+          !(typeof value?.content === 'string' && value.content.trim());
+        entry.lastStatus = empty ? '空结果' : '成功';
         entry.lastAttemptAt = Date.now();
-        observe?.(name, entry.lastAttemptAt - started, entry.lastStatus);
+        observe?.({ event: 'provider.attempt', operation, provider: name, key_slot: keySlot, attempt: attempts,
+          duration_ms: entry.lastAttemptAt - started, outcome: empty ? 'empty' : 'success' });
         usage?.observeSearch(name, entry.lastAttemptAt - started, entry.lastStatus);
         return { value, limited };
       } catch (error) {
         if (signal.aborted && signal.reason?.name !== 'TimeoutError' && signal.reason?.status !== 504) break;
         entry.lastStatus = deadline.aborted || error.status === 504 ? '超时' : error.status ?? '失败';
         entry.lastAttemptAt = Date.now();
-        observe?.(name, entry.lastAttemptAt - started, entry.lastStatus);
-        usage?.observeSearch(name, entry.lastAttemptAt - started, entry.lastStatus);
-        if (signal.aborted) break;
-        const pause = keyBackoff(error);
+        const pause = signal.aborted ? null : keyBackoff(error);
         // 查询或渠道本身失败时切换渠道，只有凭证相关失败才试同一渠道的其他密钥。
-        if (!pause) break;
-        const readyAt = Date.now() + pause.duration;
-        if (readyAt >= entry.readyAt) {
-          entry.readyAt = readyAt;
-          entry.limited = pause.limited;
+        if (pause) {
+          const readyAt = Date.now() + pause.duration;
+          if (readyAt >= entry.readyAt) {
+            entry.readyAt = readyAt;
+            entry.limited = pause.limited;
+          }
+          limited ||= entry.limited;
         }
-        limited ||= entry.limited;
+        const timedOut = entry.lastStatus === '超时';
+        const fields = errorFields(error, 'provider_request_failed');
+        observe?.({ event: 'provider.attempt', operation, provider: name, key_slot: keySlot, attempt: attempts,
+          duration_ms: entry.lastAttemptAt - started, outcome: timedOut ? 'timeout' : 'error',
+          status_code: timedOut ? 504 : error.status, upstream_status_code: error.upstreamStatus,
+          cooldown_ms: pause ? Math.max(0, entry.readyAt - Date.now()) : undefined,
+          ...fields, error_code: timedOut ? 'provider_timeout' : fields.error_code });
+        usage?.observeSearch(name, entry.lastAttemptAt - started, entry.lastStatus);
+        if (!pause) break;
       }
     }
     return { limited };
@@ -161,14 +178,17 @@ export function createSearchService(settings, fetchRequest = fetch, usage) {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(Math.min(settings.searchTotalTimeout, requested))]);
     let previousProvider;
     for (const name of searchOrder) {
-      if (previousProvider) usage?.observeFallback(previousProvider);
+      if (previousProvider) {
+        usage?.observeFallback(previousProvider);
+        options.observe?.({ event: 'provider.fallback', operation: 'search', provider: previousProvider, next_provider: name });
+      }
       previousProvider = name;
       const { value: results, limited } = await usePool(name, pools.get(name), deadline, async (request, credential) => {
         const raw = await searchAdapters[name](request, credential, parameters, searchProviders[name]);
         return normalizeHits(raw, parameters);
       }, options);
       signal.throwIfAborted();
-      if (deadline.aborted) throw new GatewayError(504, '搜索超过总时限');
+      if (deadline.aborted) throw new GatewayError(504, '搜索超过总时限', undefined, 'search_total_timeout');
       quotaLimited ||= limited;
       if (!results) continue;
       successful = true;
@@ -181,15 +201,19 @@ export function createSearchService(settings, fetchRequest = fetch, usage) {
       return value;
     }
     if (successful) return { query, provider: null, results: [] };
-    if (quotaLimited) throw new GatewayError(429, '可用搜索渠道暂时达到调用限额');
-    throw new GatewayError(502, '搜索渠道暂不可用，请检查密钥或服务连通性');
+    if (quotaLimited) throw new GatewayError(429, '可用搜索渠道暂时达到调用限额', undefined, 'provider_quota_exhausted');
+    throw new GatewayError(502, '搜索渠道暂不可用，请检查密钥或服务连通性', undefined, 'search_channels_unavailable');
   }
 
-  async function extract(url, signal, owner) {
+  async function extract(url, signal, owner, observe) {
     const { pools } = current;
+    let previousProvider;
     for (const [name, adapter] of Object.entries(extractAdapters)) {
       if (!pools.has(name)) continue;
-      const { value: page } = await usePool(name, pools.get(name), signal, (request, credential) => adapter(request, credential, url), { owner });
+      if (previousProvider) observe?.({ event: 'provider.fallback', operation: 'extract', provider: previousProvider, next_provider: name });
+      previousProvider = name;
+      const { value: page } = await usePool(name, pools.get(name), signal,
+        (request, credential) => adapter(request, credential, url), { owner, observe, operation: 'extract' });
       signal.throwIfAborted();
       if (typeof page?.content === 'string' && page.content.trim()) return page;
     }

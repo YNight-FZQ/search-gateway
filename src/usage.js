@@ -94,7 +94,7 @@ export function createUsageService(settings, fetchRequest) {
   const upstream = timingCounters();
   const channelTimings = new Map();
   const streamFirstEvent = { count: 0, lastMs: null };
-  const limitWeb = minuteLimiter(settings.webRate, '此令牌的网页操作已达到每分钟上限');
+  const limitWeb = minuteLimiter(settings.webRate, '此令牌的网页操作已达到每分钟上限', 'web_operation_rate_limit');
   let current;
   function configure({ searchOrder, searchProviders }) {
     const registered = new Set(searchOrder.flatMap((provider) => searchProviders[provider].keys.map((key) => quotaId(provider, key))));
@@ -154,7 +154,7 @@ export function createUsageService(settings, fetchRequest) {
   function observeSearch(provider, elapsed, status) {
     const stats = channelTiming(provider);
     observeTiming(stats, elapsed, status, status === '成功' || status === '空结果');
-    if (status === 429 || status === 402) stats.quotaErrors++;
+    if ([402, 429, 432, 433].includes(status)) stats.quotaErrors++;
   }
 
   function observeFallback(provider) { channelTiming(provider).fallbacks++; }

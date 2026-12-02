@@ -78,13 +78,36 @@ node --experimental-sqlite --env-file=.env src/main.js
 | `FETCH_PROVIDER_FALLBACK` | 默认 `off`。设置 `on` 后，符合条件的直接抓取失败可以尝试已启用的 Tavily Extract 或 Exa Contents。 |
 | `SEARCH_CACHE_SECONDS`、`MAX_SEARCH_CALLS`、`DIRECT_REQUESTS_PER_MINUTE` | 默认缓存 300 秒，每个模型或批量请求最多 6 次网页操作，每枚网关密钥每分钟最多 60 次独立请求与 MCP 工具调用。 |
 | `WEB_OPERATIONS_PER_MINUTE` | 默认 60 次，按网关客户端密钥在对话、独立接口和 MCP 之间共享。批量搜索和抓取逐项计数，MCP 站点抓取和站点地图各按一次工具操作计数。 |
-| `MAX_BODY_MB`、`ACCESS_LOG` | 默认 32 MiB（兆字节）。日志记录请求编号、动作、渠道、状态和耗时。`ACCESS_LOG=off` 可关闭访问日志。 |
+| `MAX_BODY_MB` | 默认 32 MiB（二进制兆字节），限制网关解析的请求体大小。 |
+| `ACCESS_LOG`、`LOG_LEVEL`、`LOG_CLIENT_IP` | 默认开启请求日志，级别为 `info`，客户端 IP 默认留空。 [请求日志](#请求日志) |
 
 网关按环境变量或管理后台维护的密钥列表在本地校验请求。使用完整密钥，保留实际的 `sk-` 前缀。常规模型请求、独立工具与 MCP 调用及 WebSocket 握手都需要匹配，缺少或未配置在列表中的密钥返回 `401`。`GET /healthz` 和来源获准的浏览器跨域预检可直接访问。
 
 同时使用模型和网页工具时，把用户已有的 New API 令牌写入列表。模型请求转发原密钥，由 New API 校验和计量。仅调用独立搜索或抓取时，可以配置单独的网关密钥，运行工具无需调用 New API 的模型列表接口。搜索和提取消耗渠道额度，缓存、独立接口限流和 Codex 出处编号按网关密钥隔离。
 
 通过环境变量模式运行时，改动 `.env` 后重新创建 Docker 容器或重启 Node.js 进程。启用持久化配置后，通过管理后台保存修改即可生效。
+
+## 请求日志
+
+网关用 Pino 将结构化日志以每行一条 JSON 输出到标准输出。日志字段包括 UTC 时间、级别、事件名和中文说明。用响应头 `x-web-gateway-id` 的值匹配日志里的 `request_id`，可以把请求及其中的渠道调用串起来。Docker Compose 的日志留存由部署环境的日志驱动管理。
+
+| 事件名 | 可核对的信息 |
+| --- | --- |
+| `http.request` | 请求结束时的路由、方法、总耗时、HTTP 状态、鉴权结果及中断信息。网关解析过的请求还记录字节数。 |
+| `upstream.response`、`upstream.stream_retry` | New API 的响应头耗时、状态、模型回合号及是否请求流式。上游要求流式时会记一条重试事件。 |
+| `web.tool`、`model.tool_call`、`mcp.tool` | 工具执行耗时、成功或失败、缓存命中、搜索结果数量，以及网页的正文格式和截断状态。 |
+| `provider.attempt`、`provider.fallback`、`fetch.fallback` | 渠道和凭证序号、尝试次数、服务商状态、冷却时间及渠道切换。抓取回退会另外标出第三方正文提取。 |
+| `model.first_event`、`websocket.handshake`、`websocket.closed` | 联网对话首个模型事件耗时、WebSocket 握手结果及连接持续时间。 |
+
+排查流式失败时同时看 `status_code` 和 `error_status_code`。例如已发送 HTTP `200` 后模型续答返回 `503`，前者保持 `200`，后者记 `503`，`outcome` 为 `error`。连接提前关闭且无法归因为上游错误时，`outcome` 为 `aborted`。常见的 `error_code` 包括 `gateway_auth_required`（鉴权失败）、`direct_request_rate_limit`（接口限流）、`web_operation_rate_limit`（网页操作限流）和 `web_request_timeout`（联网请求总时限）。
+
+日志只记录预定义路由和诊断字段。密钥、Cookie、查询参数、提示词、搜索词和抓取正文均排除在外。需要查客户端 IP 时，设置 `LOG_CLIENT_IP=on`，地址来自可信代理链。将 `LOG_LEVEL` 设为 `debug` 可查看请求开始、成功的健康检查和因冷却而跳过的密钥。`ACCESS_LOG=off` 可关闭请求事件。 [环境变量说明](./环境变量说明.md)
+
+```sh
+docker compose logs --tail=100 search-gateway
+docker compose logs --since=30m --no-log-prefix search-gateway \
+  | jq -R --arg id '替换为请求编号' 'fromjson? | select(.request_id == $id)'
+```
 
 ## 管理后台
 

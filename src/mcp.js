@@ -3,6 +3,7 @@ import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import packageInfo from '../package.json' with { type: 'json' };
 import { directResult } from './direct.js';
+import { errorFields } from './logger.js';
 import { MAX_PAGE_CHARS } from './pages.js';
 import { GatewayError } from './settings.js';
 
@@ -22,7 +23,7 @@ export async function serveMcp(req, res, { allowedOrigins, owner, signal: reques
   res.setHeader('Cache-Control', 'no-store');
   const origin = req.headers.origin;
   if (origin !== undefined) {
-    if (!allowedOrigins.has(origin)) throw new GatewayError(403, 'MCP 请求来源未获允许');
+    if (!allowedOrigins.has(origin)) throw new GatewayError(403, 'MCP 请求来源未获允许', undefined, 'mcp_origin_forbidden');
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Origin', origin);
     if (req.method === 'OPTIONS') {
@@ -35,7 +36,7 @@ export async function serveMcp(req, res, { allowedOrigins, owner, signal: reques
   }
   if (!owner) {
     res.setHeader('WWW-Authenticate', 'Bearer realm="search-gateway"');
-    throw new GatewayError(401, '网关密钥缺失或不在允许列表中');
+    throw new GatewayError(401, '网关密钥缺失或不在允许列表中', undefined, 'gateway_auth_required');
   }
 
   const run = (tool, operation) => async (args, { mcpReq }) => {
@@ -45,18 +46,20 @@ export async function serveMcp(req, res, { allowedOrigins, owner, signal: reques
       signal.throwIfAborted();
       limit(owner);
       const result = await operation(args, signal);
-      observe(tool, result.provider, Date.now() - started, result.cached ? '缓存' : '成功');
+      observe({ event: 'mcp.tool', operation: tool, provider: result.provider,
+        duration_ms: Date.now() - started, outcome: result.cached ? 'cache_hit' : 'success' });
       return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
     } catch (error) {
       const cause = signal.aborted ? signal.reason : error;
       if (signal.aborted && !(cause instanceof GatewayError)) signal.throwIfAborted();
       const status = cause instanceof GatewayError ? cause.status : 502;
       const message = cause instanceof GatewayError ? cause.message : '网页工具调用失败';
-      observe(tool, null, Date.now() - started, status);
+      observe({ event: 'mcp.tool', operation: tool, duration_ms: Date.now() - started,
+        outcome: 'error', status_code: status, ...errorFields(cause, 'mcp_tool_failed') });
       return { isError: true, content: [{ type: 'text', text: message }], structuredContent: { status, error: message } };
     }
   };
-  const direct = (path) => (args, signal) => directResult(path, args, { searchService, pages, owner, signal, maxCalls, observe });
+  const direct = (path) => (args, signal) => directResult(path, args, { searchService, pages, owner, signal, maxCalls });
   const siteFields = {
     url: WEB_URL.describe('公开站点的起始网址'),
     max_pages: z.number().int().min(1).max(maxCalls).optional().describe('最多访问的网页数，当前上限为 ' + maxCalls),
@@ -75,7 +78,7 @@ export async function serveMcp(req, res, { allowedOrigins, owner, signal: reques
         recency: z.number().int().min(1).max(3650).optional().describe('渠道支持时，限制结果在最近多少天内'),
         ...DOMAIN_FILTERS,
       }),
-    }, run('MCP 搜索', direct('/v1/search')));
+    }, run('web_search', direct('/v1/search')));
     server.registerTool('web_fetch', {
       description: '打开一个或多个公开网址并提取正文。url 和 urls 任选一项。',
       annotations: TOOL_ANNOTATIONS,
@@ -87,24 +90,24 @@ export async function serveMcp(req, res, { allowedOrigins, owner, signal: reques
         ...DOMAIN_FILTERS,
       }).refine(({ url, urls }) => Boolean(url) !== Boolean(urls), '请提供 url 或 urls 中的一项')
         .meta({ oneOf: [{ required: ['url'] }, { required: ['urls'] }] }),
-    }, run('MCP 抓取', direct('/v1/fetch')));
+    }, run('web_fetch', direct('/v1/fetch')));
     server.registerTool('web_crawl', {
       description: '沿公开站点的同源链接读取多页正文，按站点规则、页数和深度限制抓取。',
       annotations: TOOL_ANNOTATIONS,
       inputSchema: z.object({ ...siteFields, format: PAGE_FORMAT,
         char_limit: z.number().int().min(1).max(MAX_PAGE_CHARS).optional().describe('每页正文字符数上限，默认 4000') }),
-    }, run('MCP 站点抓取', (args, signal) => usage.track(owner, 'web_crawl', () => sites.crawl(args, signal))));
+    }, run('web_crawl', (args, signal) => usage.track(owner, 'web_crawl', () => sites.crawl(args, signal))));
     server.registerTool('web_map', {
       description: '从公开站点地图和同源链接发现网址，返回网址列表。',
       annotations: TOOL_ANNOTATIONS,
       inputSchema: z.object({ ...siteFields,
         max_urls: z.number().int().min(1).max(100).optional().describe('最多返回的网址数量，默认 100') }),
-    }, run('MCP 站点地图', (args, signal) => usage.track(owner, 'web_map', () => sites.map(args, signal))));
+    }, run('web_map', (args, signal) => usage.track(owner, 'web_map', () => sites.map(args, signal))));
     server.registerTool('web_usage', {
       description: '查看当前网关密钥的工具用量和各渠道请求次数。管理员可查看渠道提供的额度信息。',
       annotations: TOOL_ANNOTATIONS,
       inputSchema: z.object({}),
-    }, run('MCP 用量', (_args, signal) => usage.read(owner, showQuotas, signal)));
+    }, run('web_usage', (_args, signal) => usage.read(owner, showQuotas, signal)));
     return server;
   }, { maxRequestBodySize: MCP_BODY_LIMIT });
 

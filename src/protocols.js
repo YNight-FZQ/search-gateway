@@ -184,7 +184,7 @@ export function allCalls(protocol, reply) {
     }));
 }
 
-export function createExecution(plan, searchService, pages, owner, signal, observe) {
+export function createExecution(plan, searchService, pages, owner, signal) {
   const events = [];
   let used = 0;
   const context = plan.protocol === 'messages' ? messagesContext(plan.history, plan.system) : null;
@@ -217,7 +217,7 @@ export function createExecution(plan, searchService, pages, owner, signal, obser
         if (spec.kind === 'search') {
           Object.assign(record, await searchService.search(value, { ...opts,
             limit: args.limit ?? args.count ?? args.numResults ?? args.max_results ?? ({ low: 3, high: 8 }[hosted.search_context_size] ?? 5),
-            topic: args.topic, recency: args.recency, timeout: args.timeout, observe }, signal));
+            topic: args.topic, recency: args.recency, timeout: args.timeout }, signal));
         } else {
           if (context && spec.native) context.allowFetch(value, hosted.url_sources);
           if (args.pattern != null && (typeof args.pattern !== 'string' || !args.pattern || args.pattern.length > 400)) {

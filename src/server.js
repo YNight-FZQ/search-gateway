@@ -10,6 +10,7 @@ import { clientIpFor } from './client-ip.js';
 import { createCodexSearch } from './codex-search.js';
 import { materializeConfiguration, tokenOwner } from './configuration.js';
 import { abortable, responseText } from './io.js';
+import { createLogger, errorFields, eventWriter } from './logger.js';
 import { MCP_PATH, serveMcp } from './mcp.js';
 import { isNewApiWebRequest, newApiWebLocation, setNewApiWebHeaders } from './new-api-web.js';
 import { allCalls, continueModel, createExecution, finishReply, searchPlan, totalUsage } from './protocols.js';
@@ -27,10 +28,14 @@ const MODEL_ENDPOINTS = new Map([
   ['/v1/chat/completions', 'chat'], ['/v1/responses', 'responses'], ['/v1/messages', 'messages'],
 ]);
 const ROOT_ALIASES = new Set(['/chat/completions', '/responses', '/responses/compact', '/messages', '/messages/count_tokens', '/models', '/search', '/fetch', '/tools/search', '/tools/fetch', '/alpha/search', '/mcp']);
+const KNOWN_PROXY_PATHS = new Set(['/v1/models', '/v1/responses/compact', '/v1/messages/count_tokens']);
+const ADMIN_LOG_PATHS = new Set(['/gateway-admin', '/gateway-admin/api/config', '/gateway-admin/api/runtime',
+  '/gateway-admin/api/quotas', '/gateway-admin/api/test']);
 const HOP_HEADERS = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
 const unpackBody = { gzip: promisify(gunzip), br: promisify(brotliDecompress), deflate: promisify(inflate) };
 const PENDING_LIMIT = 128;
 const PENDING_TTL = 1_800_000;
+const REQUEST_ID_HEADER = 'x-web-gateway-id';
 const WEB_SOCKET_KEY_PREFIX = 'openai-insecure-api-key.';
 const AUTH_ERROR = '网关密钥缺失或不在允许列表中';
 
@@ -101,7 +106,7 @@ function requestHeaders(req, clientIp, replacement, decoded = false) {
   return headers;
 }
 
-function proxy(req, res, url, signal, timeout, { replacement, decoded = false, web, clientIp, observe } = {}) {
+function proxy(req, res, url, signal, timeout, { replacement, decoded = false, web, clientIp, observe, onStreamError } = {}) {
   const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
   const forwarded = requestHeaders(req, clientIp, replacement, decoded);
   delete forwarded['sec-websocket-protocol'];
@@ -118,35 +123,44 @@ function proxy(req, res, url, signal, timeout, { replacement, decoded = false, w
     let receivedHeaders = false;
     const out = send(url, options, (incoming) => {
       receivedHeaders = true;
-      observe?.(Date.now() - started, incoming.statusCode);
       const headers = headerSet(incoming.headers);
-      delete headers['x-web-gateway-id'];
-      if (headers['content-type']?.includes('text/event-stream')) headers['x-accel-buffering'] = 'no';
+      const streaming = headers['content-type']?.includes('text/event-stream') ?? false;
+      observe({ duration_ms: Date.now() - started, status_code: incoming.statusCode, upstream_stream: streaming });
+      delete headers[REQUEST_ID_HEADER];
+      if (streaming) headers['x-accel-buffering'] = 'no';
       if (web && headers.location) headers.location = newApiWebLocation(headers.location, url, web.newApi);
       res.writeHead(incoming.statusCode, headers);
+      incoming.once('error', (error) => {
+        if (!signal.aborted && !res.destroyed) onStreamError(error);
+      });
       pipeline(incoming, res).then(resolve, reject);
     });
     out.on('error', (error) => {
-      if (!receivedHeaders && !signal.aborted) observe?.(Date.now() - started, error.status === 504 ? '超时' : 502);
+      if (!receivedHeaders && !signal.aborted) {
+        const timeout = error.status === 504;
+        observe({ duration_ms: Date.now() - started, status_code: timeout ? 504 : 502, outcome: timeout ? 'timeout' : 'error',
+          ...errorFields(error, 'upstream_connection_error') });
+      }
       reject(error);
     });
-    out.setTimeout(timeout, () => out.destroy(new GatewayError(504, '连接 New API 超时')));
+    out.setTimeout(timeout, () => out.destroy(new GatewayError(504, '连接 New API 超时', undefined, 'upstream_timeout')));
     if (replacement === undefined) req.pipe(out);
     else out.end(replacement);
   });
 }
 
-function relayUpgrade(req, socket, head, url, timeout, clientIp) {
+function relayUpgrade(req, socket, head, url, timeout, { clientIp, requestId, report }) {
   const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
-  const failUpgrade = () => socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
   const out = send(url, {
     method: req.method, headers: { ...requestHeaders(req, clientIp), connection: 'Upgrade', upgrade: 'websocket' },
   });
   socket.on('error', () => out.destroy());
   out.on('upgrade', (response, peer, firstBytes) => {
-    const headers = [];
+    report(101);
+    const headers = [`${REQUEST_ID_HEADER}: ${requestId}`];
     for (let index = 0; index < response.rawHeaders.length; index += 2) {
-      headers.push(`${response.rawHeaders[index]}: ${response.rawHeaders[index + 1]}`);
+      const name = response.rawHeaders[index];
+      if (name.toLowerCase() !== REQUEST_ID_HEADER) headers.push(`${name}: ${response.rawHeaders[index + 1]}`);
     }
     socket.write(`HTTP/1.1 101 Switching Protocols\r\n${headers.join('\r\n')}\r\n\r\n`);
     if (firstBytes.length) socket.write(firstBytes);
@@ -158,15 +172,20 @@ function relayUpgrade(req, socket, head, url, timeout, clientIp) {
     socket.pipe(peer).pipe(socket);
   });
   out.on('response', (response) => {
+    report(response.statusCode);
     const headers = headerSet(response.headers);
+    headers[REQUEST_ID_HEADER] = requestId;
     const lines = Object.entries(headers).flatMap(([name, values]) => [values].flat().map((value) => name + ': ' + value));
     socket.write('HTTP/1.1 ' + response.statusCode + ' ' + response.statusMessage + '\r\n' + lines.join('\r\n') + '\r\nConnection: close\r\n\r\n');
     response.on('error', () => socket.destroy());
     response.pipe(socket);
   });
-  out.on('error', failUpgrade);
+  out.on('error', (error) => {
+    report(502, { ...errorFields(error, 'upstream_connection_error'), error_status_code: error.status });
+    socket.end(`HTTP/1.1 502 Bad Gateway\r\n${REQUEST_ID_HEADER}: ${requestId}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  });
   socket.on('close', () => out.destroy());
-  out.setTimeout(timeout, () => out.destroy());
+  out.setTimeout(timeout, () => out.destroy(new GatewayError(504, '连接 New API WebSocket 超时', undefined, 'upstream_timeout')));
   out.end();
 }
 
@@ -176,7 +195,7 @@ function fetchHeaders(response) {
   delete headers['content-length'];
   delete headers['content-encoding'];
   delete headers['content-type'];
-  delete headers['x-web-gateway-id'];
+  delete headers[REQUEST_ID_HEADER];
   return headers;
 }
 
@@ -226,7 +245,8 @@ function withoutSearchBeta(headers) {
   else delete headers['anthropic-beta'];
 }
 
-export function createGateway(settings, { fetchRequest = fetch, pageTransport, configurationStore } = {}) {
+export function createGateway(settings, { fetchRequest = fetch, pageTransport, configurationStore,
+  logger = createLogger(settings.logLevel) } = {}) {
   let routing = configurationStore ? materializeConfiguration(configurationStore.read().data, settings.adminKey) : {
     searchProviders: settings.searchProviders, searchOrder: settings.searchOrder,
     allowedOwners: new Set(settings.gatewayApiKeys.map(tokenOwner)),
@@ -234,14 +254,12 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
   };
   const runtime = { ...settings, ...routing };
   const usage = createUsageService(runtime, fetchRequest);
-  const limitDirectRequests = minuteLimiter(settings.directRate, '此令牌的独立网页请求已达到每分钟上限');
+  const trafficLogger = settings.accessLog ? logger : logger.child({}, { level: 'silent' });
+  const limitDirectRequests = minuteLimiter(settings.directRate, '此令牌的独立网页请求已达到每分钟上限', 'direct_request_rate_limit');
   const searchBackend = createSearchService(runtime, fetchRequest, usage);
   const pageBackend = createPageService(settings, { ...pageTransport, extract: searchBackend.extract });
-  const searchService = { search: (query, options, signal) =>
-    usage.track(options?.owner, 'web_search', () => searchBackend.search(query, options, signal)) };
-  const pages = { read: (url, options, signal) => usage.track(options?.owner, 'web_fetch', () => pageBackend.read(url, options, signal)) };
   const sites = createSiteService(settings, pageBackend.siteDocument);
-  const codexSearch = createCodexSearch(searchService, pages, settings.maxSearchCalls);
+  const codexSearch = createCodexSearch(settings.maxSearchCalls);
   const responsePending = new Map();
   const admin = settings.adminKey && configurationStore ? createAdminHandler({
     adminKey: settings.adminKey, store: configurationStore, searchBackend, usage, sendJson, readBody,
@@ -268,28 +286,58 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
     return { ...body, input: [...pending.outputs, ...(input ?? []).filter((item) =>
       item?.type !== 'function_call_output' || !pending.outputs.some((output) => output.call_id === item.call_id))] };
   }
-  function record(id, action, provider, elapsed, status) {
-    if (settings.accessLog) console.log(JSON.stringify({ 请求: id, 操作: action, 渠道: provider ?? null, 耗时毫秒: elapsed, 状态: status }));
+  function webTools(record) {
+    async function run(operation, owner, signal, work) {
+      const started = performance.now();
+      try {
+        const result = await usage.track(owner, `web_${operation}`, work);
+        record({ event: 'web.tool', operation, provider: result.provider, duration_ms: Math.round(performance.now() - started),
+          outcome: result.cached ? 'cache_hit' : result.results?.length === 0 ? 'empty' : 'success',
+          result_count: result.results?.length, format: result.format, truncated: result.truncated });
+        return result;
+      } catch (error) {
+        const cause = signal?.aborted ? signal.reason : error;
+        const cancelled = signal?.aborted && !(cause instanceof GatewayError);
+        record({ event: 'web.tool', operation, duration_ms: Math.round(performance.now() - started),
+          outcome: cancelled ? 'aborted' : 'error', status_code: cause?.status,
+          ...errorFields(cause, cancelled ? 'request_aborted' : 'web_tool_failed') });
+        throw error;
+      }
+    }
+    return {
+      searchService: { search: (query, options, signal) => run('search', options?.owner, signal,
+        () => searchBackend.search(query, { ...options, observe: record }, signal)) },
+      pages: { read: (url, options, signal) => run('fetch', options?.owner, signal,
+        () => pageBackend.read(url, { ...options, observe: record }, signal)) },
+    };
   }
 
-  function recordUpstream(id, elapsed, status) {
-    usage.observeUpstream(elapsed, status);
-    record(id, 'New API 响应头', null, elapsed, status);
+  function recordUpstream(record, fields) {
+    const { status_code: status, duration_ms: duration, outcome = status >= 400 ? 'error' : 'success' } = fields;
+    usage.observeUpstream(duration, outcome === 'timeout' ? '超时' : status);
+    record({ event: 'upstream.response', ...fields, outcome });
   }
 
-  async function fetchNewApi(url, init, requestId, signal) {
+  async function fetchNewApi(url, init, record, round, upstreamStreaming, signal) {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(settings.upstreamTimeout)]);
     const started = Date.now();
+    const observe = (fields) => recordUpstream(record, { model_round: round, upstream_stream: upstreamStreaming,
+      duration_ms: Date.now() - started, ...fields });
     try {
       const response = await abortable(() => fetchRequest(url, { ...init, signal: deadline, redirect: 'manual' }), deadline);
-      recordUpstream(requestId, Date.now() - started, response.status);
+      observe({ status_code: response.status });
       return { response, deadline };
     } catch (error) {
-      if (signal.aborted && signal.reason?.status === 504) recordUpstream(requestId, Date.now() - started, '超时');
+      if (signal.aborted && signal.reason?.status === 504) {
+        observe({ status_code: 504, outcome: 'timeout', ...errorFields(signal.reason) });
+      }
       signal.throwIfAborted();
-      recordUpstream(requestId, Date.now() - started, error.name === 'TimeoutError' ? '超时' : 502);
-      if (error.name === 'TimeoutError') throw new GatewayError(504, '连接 New API 超时');
-      throw new GatewayError(502, '无法连接 New API');
+      if (error.name === 'TimeoutError') {
+        observe({ status_code: 504, outcome: 'timeout', ...errorFields(error, 'upstream_timeout') });
+        throw new GatewayError(504, '连接 New API 超时', undefined, 'upstream_timeout');
+      }
+      observe({ status_code: 502, outcome: 'error', ...errorFields(error, 'upstream_connection_error') });
+      throw new GatewayError(502, '无法连接 New API', undefined, 'upstream_connection_error');
     }
   }
 
@@ -300,21 +348,21 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
 
   async function withinWebTime(signal, work) {
     const budget = new AbortController();
-    const timer = setTimeout(() => budget.abort(new GatewayError(504, '联网请求超过总时限')), settings.webRequestTimeout);
+    const timer = setTimeout(() => budget.abort(new GatewayError(504, '联网请求超过总时限', undefined, 'web_request_timeout')),
+      settings.webRequestTimeout);
     timer.unref();
     try { return await work(AbortSignal.any([signal, budget.signal])); }
     finally { clearTimeout(timer); }
   }
 
-  async function modelWithSearch(req, res, url, original, plan, owner, clientIp, started, signal) {
+  async function modelWithSearch(req, res, url, original, plan, { owner, clientIp, started, record }, signal) {
     const { protocol } = plan;
     if (protocol === 'chat' && Number(original.n) > 1) throw new GatewayError(400, '搜索请求每次支持生成一个候选回答');
     if (protocol === 'responses' && (original.background === true || original.conversation != null)) {
       throw new GatewayError(400, '网页工具暂不支持 Responses 的后台任务或 conversation 参数，请使用普通 HTTP 对话请求');
     }
-    const requestId = res.getHeader('x-web-gateway-id');
-    const execution = createExecution(plan, searchService, pages, owner, signal,
-      (provider, elapsed, status) => record(requestId, '搜索尝试', provider, elapsed, status));
+    const { searchService, pages } = webTools(record);
+    const execution = createExecution(plan, searchService, pages, owner, signal);
     const modelUsage = Object.create(null);
     let request = plan.request;
     let useStream = settings.upstreamStream === 'always' || original.stream === true;
@@ -336,20 +384,23 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
         headers.accept = useStream ? 'text/event-stream' : 'application/json';
         delete headers['sec-websocket-protocol'];
         if (protocol === 'messages') withoutSearchBeta(headers);
-        ({ response, deadline } = await fetchNewApi(url, { method: 'POST', headers, body: data }, requestId, signal));
+        ({ response, deadline } = await fetchNewApi(url, { method: 'POST', headers, body: data }, record, turn + 1, useStream, signal));
         if (response.ok) break;
         try { upstreamError = await responseText(response, 1024 * 1024, deadline); }
         catch (error) {
           signal.throwIfAborted();
-          if (deadline.aborted) throw new GatewayError(504, '读取 New API 响应超时');
+          if (deadline.aborted) throw new GatewayError(504, '读取 New API 响应超时', undefined, 'upstream_body_timeout');
           throw error;
         }
         if (useStream || !retryAsStream(response.status, upstreamError)) break;
+        record({ event: 'upstream.stream_retry', model_round: turn + 1, status_code: response.status });
         useStream = true;
       }
       const responseHeaders = fetchHeaders(response);
       if (!response.ok) {
-        if (res.headersSent) throw new GatewayError(response.status, 'New API 续答失败（HTTP ' + response.status + '）');
+        if (res.headersSent) {
+          throw new GatewayError(response.status, 'New API 续答失败（HTTP ' + response.status + '）', undefined, 'upstream_model_error');
+        }
         res.writeHead(response.status, { ...responseHeaders, 'Content-Type': response.headers.get('content-type') ?? 'application/json' });
         res.end(upstreamError);
         return;
@@ -363,19 +414,25 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
         }
       } catch (error) {
         signal.throwIfAborted();
-        if (deadline.aborted || error.name === 'TimeoutError') throw new GatewayError(504, '读取 New API 响应超时');
+        if (deadline.aborted || error.name === 'TimeoutError') {
+          throw new GatewayError(504, '读取 New API 响应超时', undefined, 'upstream_body_timeout');
+        }
         if (error instanceof GatewayError) throw error;
-        throw new GatewayError(502, 'New API 未返回有效的 JSON 或服务器发送事件');
+        throw new GatewayError(502, 'New API 未返回有效的 JSON 或服务器发送事件', undefined, 'invalid_upstream_response');
       }
       const expected = { chat: 'choices', messages: 'content', responses: 'output' }[protocol];
-      if (!Array.isArray(reply?.[expected])) throw new GatewayError(502, 'New API 返回了无法识别的模型响应');
+      if (!Array.isArray(reply?.[expected])) {
+        throw new GatewayError(502, 'New API 返回了无法识别的模型响应', undefined, 'invalid_upstream_response');
+      }
       totalUsage(modelUsage, reply.usage);
       const all = allCalls(protocol, reply);
       const calls = all.filter((call) => plan.specs.has(call.name));
       if (calls.length > 32 || calls.some((call) => typeof call.id !== 'string' || !call.id)) {
-        throw new GatewayError(502, '模型返回了无效的网页工具调用');
+        throw new GatewayError(502, '模型返回了无效的网页工具调用', undefined, 'invalid_upstream_tool_call');
       }
-      if (calls.length && turn > plan.maxCalls) throw new GatewayError(502, '模型在工具调用结束后仍要求重复执行');
+      if (calls.length && turn > plan.maxCalls) {
+        throw new GatewayError(502, '模型在工具调用结束后仍要求重复执行', undefined, 'upstream_tool_round_limit');
+      }
       const interrupted = ['incomplete', 'failed', 'cancelled'].includes(reply.status) ||
         ['length', 'content_filter'].includes(reply.choices?.[0]?.finish_reason) || reply.stop_reason === 'max_tokens';
       if (original.stream === true && settings.sseHeartbeat && !heartbeatStarted && !interrupted && calls.length) {
@@ -383,10 +440,13 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
         heartbeatStarted = true;
       }
       for (const call of interrupted ? [] : calls) {
-        const started = Date.now();
+        const toolStarted = performance.now();
         await execution.run(call);
         const items = call.result.items ?? [call.result];
-        for (const item of items) record(requestId, plan.specs.get(call.name).kind, item.provider, Date.now() - started, item.error ? '失败' : item.cached ? '缓存' : '成功');
+        const failed = items.filter((item) => item.error);
+        record({ event: 'model.tool_call', operation: plan.specs.get(call.name).kind, model_round: turn + 1,
+          duration_ms: Math.round(performance.now() - toolStarted), item_count: items.length, failed_count: failed.length,
+          outcome: failed.length ? 'partial_error' : 'success', error_code: failed[0]?.errorCode });
       }
       if (interrupted || !calls.length || all.length !== calls.length) {
         // Responses 的上一轮存储在上游。混合回合还需要为被网关隐藏的函数补上结果。
@@ -399,9 +459,9 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
         }
         const completed = finishReply(plan, original, reply, execution.events, modelUsage, calls, owner);
         if (original.stream === true) {
-          const elapsed = Date.now() - started;
+          const elapsed = Math.round(performance.now() - started);
           usage.observeFirstEvent(elapsed);
-          record(requestId, '首个模型流事件', null, elapsed, '成功');
+          record({ event: 'model.first_event', duration_ms: elapsed, outcome: 'success' });
           writeModelStream(res, protocol, original, completed, responseHeaders);
         } else sendJson(res, response.status, completed, responseHeaders);
         return;
@@ -411,52 +471,97 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
   }
 
   const server = createServer(async (req, res) => {
-    const started = Date.now();
+    const started = performance.now();
     const requestId = randomUUID();
-    res.setHeader('x-web-gateway-id', requestId);
-    const stop = new AbortController();
-    req.on('aborted', () => stop.abort());
-    res.on('close', () => { if (!res.writableFinished) stop.abort(); });
-    const { signal } = stop;
+    res.setHeader(REQUEST_ID_HEADER, requestId);
     const clientIp = clientIpFor(req, settings.trustedProxies);
-    const forward = (url, options) => proxy(req, res, url, signal, settings.upstreamTimeout, { ...options, clientIp,
-      observe: (elapsed, status) => recordUpstream(requestId, elapsed, status) });
+    const record = eventWriter(trafficLogger.child({ request_id: requestId, method: req.method,
+      client_ip: settings.logClientIp && clientIp ? clientIp : undefined }));
+    record({ event: 'http.started' });
+    const stop = new AbortController();
+    const { signal } = stop;
+    let route = 'unmatched';
     let protocol;
+    let authorization;
+    let streaming;
     let streamWithSearch = false;
+    let requestBytes;
+    let decodedRequestBytes;
+    let failure;
+
+    function complete(finished) {
+      const status = res.headersSent ? res.statusCode : null;
+      const effectiveStatus = failure?.status ?? status;
+      const failed = failure !== undefined || (finished && status >= 400);
+      const outcome = failed ? 'error' : finished ? 'success' : 'aborted';
+      record({ event: 'http.request', route, protocol, authorization, streaming, status_code: status, outcome,
+        duration_ms: Math.round(performance.now() - started), request_bytes: requestBytes, decoded_request_bytes: decodedRequestBytes,
+        error_status_code: failure && effectiveStatus !== status ? effectiveStatus : undefined,
+        error_code: failure?.fields.error_code ?? (outcome === 'aborted' ? 'connection_closed' : undefined),
+        system_error_code: failure?.fields.system_error_code });
+    }
+    req.on('aborted', () => stop.abort());
+    res.once('finish', () => complete(true));
+    res.once('close', () => {
+      if (res.writableFinished) return;
+      stop.abort();
+      complete(false);
+    });
+    const forward = (url, options) => proxy(req, res, url, signal, settings.upstreamTimeout, { ...options, clientIp,
+      observe(fields) {
+        if (fields.upstream_stream) streaming = true;
+        if (fields.error_code) failure = { status: fields.status_code, fields };
+        recordUpstream(record, fields);
+      },
+      onStreamError(error) {
+        failure = { status: 502, fields: errorFields(error, 'upstream_stream_interrupted') };
+      },
+    });
     try {
       const requestUrl = gatewayUrl(req, settings);
       const path = requestUrl.pathname;
       if (isAdminPath(path)) {
+        route = ADMIN_LOG_PATHS.has(path) ? path : '/gateway-admin/*';
         if (!admin) throw new GatewayError(404, '管理后台尚未启用');
         return await admin(req, res, path, signal);
       }
-      if (req.method === 'GET' && path === '/healthz') return sendJson(res, 200, { status: 'ok', providers: routing.searchOrder });
+      if (req.method === 'GET' && path === '/healthz') {
+        route = '/healthz';
+        return sendJson(res, 200, { status: 'ok', providers: routing.searchOrder });
+      }
       if (path === MCP_PATH) {
+        route = MCP_PATH;
         if (!settings.mcpEnabled) throw new GatewayError(404, '网关尚未启用 MCP');
         const owner = authorizedOwner(req, requestUrl);
+        if (owner && req.method !== 'OPTIONS') authorization = 'accepted';
         return await withinWebTime(signal, (webSignal) => serveMcp(req, res, {
           allowedOrigins: settings.mcpAllowedOrigins,
-          owner, signal: webSignal, searchService, pages, sites, usage,
+          owner, signal: webSignal, ...webTools(record), sites, usage,
           maxCalls: settings.maxSearchCalls, showQuotas: routing.usageAdminOwners.has(owner),
           limit: limitDirectRequests,
-          observe: (action, provider, elapsed, status) => record(requestId, action, provider, elapsed, status),
+          observe: record,
         }));
       }
       const url = upstreamUrl(settings.newApi, path, requestUrl.search);
       if (settings.newApiWebProxy && isNewApiWebRequest(req, requestUrl, settings)) {
+        route = 'new_api_web';
         return await forward(url, { web: settings });
       }
+      const modelProtocol = MODEL_ENDPOINTS.get(path);
+      const direct = directPaths.has(path);
+      route = modelProtocol || direct || KNOWN_PROXY_PATHS.has(path) ? path : 'new_api_forward';
       if (req.method === 'OPTIONS' && req.headers.origin && req.headers['access-control-request-method']) {
         return await forward(url);
       }
-      protocol = MODEL_ENDPOINTS.get(path);
+      protocol = modelProtocol;
       const owner = authorizedOwner(req, requestUrl);
-      if (!owner) throw new GatewayError(401, AUTH_ERROR);
-      const direct = directPaths.has(path);
+      if (!owner) throw new GatewayError(401, AUTH_ERROR, undefined, 'gateway_auth_required');
+      authorization = 'accepted';
       if (req.method !== 'POST' || (!protocol && !direct)) {
         return await forward(url);
       }
       const raw = await readBody(req, settings.bodyLimit);
+      requestBytes = raw.length;
       const encoding = String(req.headers['content-encoding'] ?? 'identity').toLowerCase().trim();
       let decoded = raw;
       if (encoding !== 'identity') {
@@ -465,6 +570,7 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
         catch (error) {
           throw new GatewayError(error.code === 'ERR_BUFFER_TOO_LARGE' ? 413 : 400, '请求体无法按声明的格式解压，或解压后超过大小限制');
         }
+        decodedRequestBytes = decoded.length;
       }
       let body;
       try { body = JSON.parse(decoded); } catch { /* 常规模型请求由 New API 返回原始参数错误。 */ }
@@ -474,36 +580,24 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
       }
       if (direct) {
         limitDirectRequests(owner);
-        const started = Date.now();
-        const observed = {};
-        for (const [name, service, method] of [['searchService', searchService, 'search'], ['pages', pages, 'read']]) {
-          observed[name] = { [method]: async (...args) => {
-            const begin = Date.now();
-            try {
-              const value = await service[method](...args);
-              record(requestId, method, value.provider, Date.now() - begin, value.cached ? '缓存' : '成功');
-              return value;
-            } catch (error) { record(requestId, method, null, Date.now() - begin, '失败'); throw error; }
-          } };
-        }
         const result = await withinWebTime(signal, (webSignal) => directResult(path, body, {
-          ...observed, codexSearch, owner, signal: webSignal, maxCalls: settings.maxSearchCalls,
-          observe: (action, provider, elapsed, status) => record(requestId, action, provider, elapsed, status),
+          ...webTools(record), codexSearch, owner, signal: webSignal, maxCalls: settings.maxSearchCalls,
         }));
-        if (path === '/v1/alpha/search') record(requestId, '独立搜索与阅读', null, Date.now() - started, '完成');
         if (typeof result === 'string') {
           res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
           return res.end(result);
         }
         return sendJson(res, 200, result);
       }
+      streaming = body.stream === true;
       const effective = protocol === 'responses' ? applyPending(body, owner) : body;
       const plan = searchPlan(protocol, effective, {
         autoSearch: settings.autoSearch, maxSearchCalls: settings.maxSearchCalls, searchOrder: routing.searchOrder,
       }, owner);
       if (plan?.active) {
-        streamWithSearch = body.stream === true;
-        return await withinWebTime(signal, (webSignal) => modelWithSearch(req, res, url, body, plan, owner, clientIp, started, webSignal));
+        streamWithSearch = streaming;
+        return await withinWebTime(signal, (webSignal) => modelWithSearch(req, res, url, body, plan,
+          { owner, clientIp, started, record }, webSignal));
       }
       const modified = Boolean(plan) || effective !== body;
       const data = modified ? Buffer.from(JSON.stringify(plan?.request ?? effective)) : raw;
@@ -511,23 +605,60 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
       return await forward(url, { replacement: data, decoded: modified });
     } catch (error) {
       if (signal.aborted || res.destroyed || res.writableEnded) return;
-      if (res.headersSent && !streamWithSearch) return res.destroy();
       const status = error instanceof GatewayError ? error.status : 502;
-      if (status >= 500 && !(error instanceof GatewayError)) console.error('网关处理请求失败', error.code ?? error.name);
+      const fields = errorFields(error);
+      failure ??= { status, fields };
+      if (fields.error_code === 'gateway_auth_required' || fields.error_code === 'admin_auth_required') authorization = 'rejected';
+      if (res.headersSent && !streamWithSearch) return res.destroy();
+      if (status >= 500 && !(error instanceof GatewayError)) {
+        logger.error({ event: 'gateway.error', request_id: requestId, route, ...fields }, '网关处理请求失败');
+      }
       return fail(res, protocol, status, error instanceof GatewayError ? error.message : '网关请求处理失败');
     }
   });
   server.on('upgrade', (req, socket, head) => {
+    const started = performance.now();
+    const requestId = randomUUID();
+    const clientIp = clientIpFor(req, settings.trustedProxies);
+    const record = eventWriter(trafficLogger.child({ request_id: requestId, method: req.method, route: 'new_api_websocket',
+      client_ip: settings.logClientIp && clientIp ? clientIp : undefined }));
+    let reported = false;
+    let connectedAt;
+    let authorization;
+    function report(status, fields = {}) {
+      if (reported) return;
+      reported = true;
+      const now = performance.now();
+      if (status === 101) connectedAt = now;
+      record({ event: 'websocket.handshake', status_code: status, duration_ms: Math.round(now - started), authorization,
+        outcome: status === 101 ? 'success' : 'error', ...fields });
+    }
+    socket.once('close', () => {
+      if (connectedAt === undefined) return report(null, { outcome: 'aborted', error_code: 'connection_closed' });
+      record({ event: 'websocket.closed', duration_ms: Math.round(performance.now() - connectedAt), outcome: 'closed' });
+    });
     try {
-      if (req.headers.upgrade?.toLowerCase() !== 'websocket') return socket.destroy();
-      const url = gatewayUrl(req);
-      if (url.pathname === MCP_PATH || isAdminPath(url.pathname)) return socket.destroy();
-      if (!authorizedOwner(req, url, true)) {
-        return socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      if (req.headers.upgrade?.toLowerCase() !== 'websocket') {
+        report(null, { error_code: 'unsupported_upgrade' });
+        return socket.destroy();
       }
+      const url = gatewayUrl(req);
+      if (url.pathname === MCP_PATH || isAdminPath(url.pathname)) {
+        report(null, { error_code: 'upgrade_not_allowed' });
+        return socket.destroy();
+      }
+      if (!authorizedOwner(req, url, true)) {
+        authorization = 'rejected';
+        report(401, { error_code: 'gateway_auth_required' });
+        return socket.end(`HTTP/1.1 401 Unauthorized\r\n${REQUEST_ID_HEADER}: ${requestId}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      }
+      authorization = 'accepted';
       return relayUpgrade(req, socket, head, upstreamUrl(settings.newApi, url.pathname, url.search),
-        settings.upstreamTimeout, clientIpFor(req, settings.trustedProxies));
-    } catch { socket.destroy(); }
+        settings.upstreamTimeout, { clientIp, requestId, report });
+    } catch (error) {
+      report(null, errorFields(error));
+      socket.destroy();
+    }
   });
   return server;
 }

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { createServer, get, request } from 'node:http';
 import { test } from 'node:test';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { createLogger } from '../src/logger.js';
 import { createGateway } from '../src/server.js';
 import { readSettings } from '../src/settings.js';
 
@@ -29,6 +30,30 @@ async function local(t, handle) {
   await once(server, 'listening');
   t.after(() => { server.close(); server.closeAllConnections(); });
   return new URL('http://127.0.0.1:' + server.address().port);
+}
+
+function captureLogs(level = 'debug') {
+  const events = [];
+  const received = new EventEmitter();
+  const logger = createLogger(level, { write(line) {
+    const entry = JSON.parse(line);
+    events.push(entry);
+    received.emit('entry', entry);
+  } });
+  return {
+    logger,
+    events,
+    forResponse: (response) => events.filter((entry) => entry.request_id === response.headers.get('x-web-gateway-id')),
+    waitFor(predicate) {
+      return events.find(predicate) ?? new Promise((resolve) => {
+        received.on('entry', function check(entry) {
+          if (!predicate(entry)) return;
+          received.off('entry', check);
+          resolve(entry);
+        });
+      });
+    },
+  };
 }
 
 async function fixture(t, overrides = {}) {
@@ -98,6 +123,7 @@ async function fixture(t, overrides = {}) {
     FETCH_TIMEOUT_MS: '500', ...overrides.env,
   });
   const gateway = createGateway(settings, {
+    logger: overrides.logger,
     fetchRequest: async (raw, init) => {
       const url = new URL(raw);
       if (url.origin === newApi.origin) return fetch(url, init);
@@ -741,6 +767,7 @@ test('MCP 用量隔离调用者，管理员查询真实额度并复用短期快�
 });
 
 test('WebSocket 握手在转发前校验实际使用的密钥', async (t) => {
+  const logs = captureLogs();
   const upstreamCalls = [];
   const upstream = createServer();
   upstream.on('upgrade', (req, socket) => {
@@ -752,22 +779,23 @@ test('WebSocket 握手在转发前校验实际使用的密钥', async (t) => {
   t.after(() => upstream.close());
   const gateway = createGateway(readSettings({
     NEW_API_BASE_URL: 'http://127.0.0.1:' + upstream.address().port, GATEWAY_API_KEYS: 'sk-alpha', GATEWAY_TRUSTED_PROXIES: '127.0.0.1',
-  }));
+  }), { logger: logs.logger });
   gateway.listen(0, '127.0.0.1');
   await once(gateway, 'listening');
   t.after(() => gateway.close());
 
   function handshake(headers = {}) {
     return new Promise((resolve, reject) => {
+      const report = (response) => resolve({ status: response.statusCode, id: response.headers['x-web-gateway-id'] });
       const req = request('http://127.0.0.1:' + gateway.address().port + '/v1/responses', {
         headers: { Connection: 'Upgrade', Upgrade: 'websocket', ...headers },
       }, (response) => {
         response.resume();
-        resolve(response.statusCode);
+        report(response);
       });
       req.on('upgrade', (response, socket) => {
         socket.destroy();
-        resolve(response.statusCode);
+        report(response);
       });
       req.on('error', reject);
       req.setTimeout(1500, () => req.destroy(new Error('WebSocket 验收超时')));
@@ -775,15 +803,21 @@ test('WebSocket 握手在转发前校验实际使用的密钥', async (t) => {
     });
   }
 
-  assert.equal(await handshake(), 401);
-  assert.equal(await handshake({
+  const denied = await handshake();
+  assert.equal(denied.status, 401);
+  assert.equal((await handshake({
     Authorization: 'Bearer sk-alpha',
     'Sec-WebSocket-Protocol': 'responses, openai-insecure-api-key.sk-beta',
-  }), 401);
+  })).status, 401);
   assert.deepEqual(upstreamCalls, []);
   const protocols = 'responses, openai-insecure-api-key.sk-alpha';
-  assert.equal(await handshake({ 'Sec-WebSocket-Protocol': protocols, 'X-Forwarded-For': '203.0.113.18' }), 101);
+  const accepted = await handshake({ 'Sec-WebSocket-Protocol': protocols, 'X-Forwarded-For': '203.0.113.18' });
+  assert.equal(accepted.status, 101);
   assert.deepEqual(upstreamCalls, [{ protocols, clientIp: '203.0.113.18' }]);
+  const records = logs.events.filter(({ event }) => event === 'websocket.handshake');
+  assert.equal(records.find(({ request_id }) => request_id === denied.id)?.error_code, 'gateway_auth_required');
+  assert.equal(records.find(({ request_id }) => request_id === accepted.id)?.status_code, 101);
+  assert.doesNotMatch(JSON.stringify(logs.events), /sk-alpha|sk-beta|203\.0\.113\.18/);
 });
 
 test('缺少网关密钥时启动配置报错', () => {
@@ -1065,27 +1099,38 @@ test('普通工具保留 DSH 多查询和 Hermes 批量抓取参数，单页失�
 
 test('可选提取服务只回填实际正文并遵守域名和刷新限制', async (t) => {
   const url = 'https://news.example.org/unavailable';
-  const f = await fixture(t, { env: { FETCH_PROVIDER_FALLBACK: 'on' }, search(call) {
+  const logs = captureLogs();
+  const f = await fixture(t, { logger: logs.logger, env: { ACCESS_LOG: 'on', FETCH_PROVIDER_FALLBACK: 'on' }, search(call) {
     assert.equal(call.url.pathname, '/extract');
     assert.deepEqual(call.body.urls, [url]);
     return Response.json({ results: [{ url, raw_content: FACT }] });
   } });
-  const page = await (await f.post('/v1/fetch', { url })).json();
+  const response = await f.post('/v1/fetch', { url });
+  const page = await response.json();
   assert.equal(page.provider, 'tavily');
   assert.equal(page.final_url, null);
   assert.equal(page.content, FACT);
   assert.equal((await f.post('/v1/fetch', { url, use_cache: false })).status, 422);
   assert.equal((await f.post('/v1/fetch', { url, allowed_domains: ['example.org'] })).status, 422);
   assert.equal(f.searchCalls.length, 1);
+  const records = logs.forResponse(response);
+  assert.equal(records.find(({ event }) => event === 'fetch.fallback')?.provider, 'direct');
+  const attempt = records.find(({ event }) => event === 'provider.attempt');
+  assert.equal(attempt?.operation, 'extract');
+  assert.equal(attempt?.provider, 'tavily');
+  assert.equal(records.find(({ event }) => event === 'web.tool')?.format, 'markdown');
+  assert.equal(JSON.stringify(records).includes(url), false);
+  assert.equal(JSON.stringify(records).includes(FACT), false);
 });
 
 test('独立入口限流与取消传播到搜索渠道', async (t) => {
+  const logs = captureLogs();
   const controller = new AbortController();
   let started;
   const begin = new Promise((resolve) => { started = resolve; });
   let finish;
   const cancelled = new Promise((resolve) => { finish = resolve; });
-  const f = await fixture(t, { env: { DIRECT_REQUESTS_PER_MINUTE: '1' }, search({ init, body }) {
+  const f = await fixture(t, { logger: logs.logger, env: { ACCESS_LOG: 'on', DIRECT_REQUESTS_PER_MINUTE: '1' }, search({ init, body }) {
     if (body.query !== '取消此操作') return Response.json({ results: [HIT] });
     started();
     return new Promise((_, reject) => init.signal.addEventListener('abort', () => { finish(); reject(init.signal.reason); }, { once: true }));
@@ -1096,8 +1141,117 @@ test('独立入口限流与取消传播到搜索渠道', async (t) => {
   controller.abort();
   await rejecting;
   await cancelled;
+  const disconnected = logs.events.filter(({ event }) => event === 'http.request');
+  assert.equal(disconnected.length, 1);
+  assert.equal(disconnected[0].status_code, null);
+  assert.equal(disconnected[0].outcome, 'aborted');
   assert.equal((await f.post('/v1/search', { query: '第二次' })).status, 429);
   assert.equal((await f.post('/v1/search', { query: '其他用户' }, { token: 'sk-beta' })).status, 200);
+});
+
+test('HTTP 完成日志关联上游和鉴权结果，隐藏原始路径、凭证和请求头', async (t) => {
+  const logs = captureLogs();
+  const f = await fixture(t, { logger: logs.logger, env: { ACCESS_LOG: 'on' }, modelsStatus: 503 });
+  const denied = await fetch(f.origin + '/v1beta/models/私有路径标记?key=private-query-marker', {
+    headers: { 'X-Forwarded-For': '203.0.113.41', Cookie: 'session=private-cookie-marker' },
+  });
+  assert.equal(denied.status, 401);
+  const [rejected] = logs.forResponse(denied).filter(({ event }) => event === 'http.request');
+  assert.equal(rejected?.route, 'new_api_forward');
+  assert.equal(rejected?.authorization, 'rejected');
+  assert.equal(rejected?.error_code, 'gateway_auth_required');
+  assert.equal(rejected?.status_code, 401);
+  assert.equal(rejected?.level, 40);
+
+  const forwarded = await fetch(f.origin + '/v1/models', { headers: { Authorization: 'Bearer sk-alpha' } });
+  assert.equal(forwarded.status, 503);
+  const records = logs.forResponse(forwarded);
+  const upstream = records.find(({ event }) => event === 'upstream.response');
+  const summaries = records.filter(({ event }) => event === 'http.request');
+  assert.equal(upstream?.status_code, 503);
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].route, '/v1/models');
+  assert.equal(summaries[0].status_code, 503);
+  assert.equal(summaries[0].authorization, 'accepted');
+  assert.ok(Number.isInteger(summaries[0].duration_ms));
+  assert.ok(Number.isFinite(Date.parse(summaries[0].time)));
+  assert.doesNotMatch(JSON.stringify(logs.events), /私有路径标记|private-query-marker|private-cookie-marker|sk-alpha|203\.0\.113\.41|client_ip/);
+});
+
+test('渠道日志区分换密钥、跨渠道回退、缓存与两种网关限流', async (t) => {
+  const logs = captureLogs();
+  const f = await fixture(t, { logger: logs.logger, env: {
+    ACCESS_LOG: 'on', TAVILY_API_KEY: '', TAVILY_API_KEYS: 'private-tavily-a,private-tavily-b',
+    BRAVE_SEARCH_API_KEYS: 'private-brave', SEARCH_ORDER: 'tavily,brave',
+    DIRECT_REQUESTS_PER_MINUTE: '4', WEB_OPERATIONS_PER_MINUTE: '3',
+  }, search({ url, init }) {
+    if (url.hostname === 'api.tavily.com') {
+      const status = init.headers.Authorization.endsWith('-a') ? 429 : 402;
+      return new Response('', { status, headers: { 'Retry-After': '60' } });
+    }
+    return Response.json({ web: { results: [{ title: HIT.title, url: HIT.url, description: HIT.content }] } });
+  } });
+  const first = await f.post('/v1/search', { query: '私有搜索词标记' });
+  assert.equal(first.status, 200);
+  const records = logs.forResponse(first);
+  assert.deepEqual(records.filter(({ event }) => event === 'provider.attempt')
+    .map(({ provider, key_slot, attempt, status_code }) => [provider, key_slot, attempt, status_code]), [
+    ['tavily', 1, 1, 429], ['tavily', 2, 2, 402], ['brave', 1, 1, undefined],
+  ]);
+  assert.ok(records.filter(({ provider, event }) => provider === 'tavily' && event === 'provider.attempt')
+    .every(({ cooldown_ms }) => cooldown_ms > 0 && cooldown_ms <= 60_000));
+  assert.equal(records.find(({ event }) => event === 'provider.fallback')?.next_provider, 'brave');
+
+  const cached = await f.post('/v1/search', { query: '私有搜索词标记' });
+  assert.equal(logs.forResponse(cached).find(({ event }) => event === 'web.tool')?.outcome, 'cache_hit');
+  const cooling = await f.post('/v1/search', { query: '另一条搜索' });
+  assert.equal(cooling.status, 200);
+  assert.equal(logs.forResponse(cooling).filter(({ event }) => event === 'provider.key_skipped').length, 2);
+  for (const code of ['web_operation_rate_limit', 'direct_request_rate_limit']) {
+    const limited = await f.post('/v1/search', { query: '限流验证' });
+    assert.equal(limited.status, 429);
+    assert.equal(logs.forResponse(limited).find(({ event }) => event === 'http.request')?.error_code, code);
+  }
+  assert.doesNotMatch(JSON.stringify(logs.events), /private-tavily|private-brave|私有搜索词标记|news\.example\.org/);
+});
+
+test('日志级别与访问日志开关生效，启用客户端 IP 时只记录可信链解析结果', async (t) => {
+  const logs = captureLogs('warn');
+  const f = await fixture(t, { logger: logs.logger,
+    env: { ACCESS_LOG: 'on', LOG_CLIENT_IP: 'on', GATEWAY_TRUSTED_PROXIES: '127.0.0.1' } });
+  const denied = await f.post('/v1/search', { query: '未授权' }, { token: null, headers: {
+    'X-Forwarded-For': '203.0.113.1, 203.0.113.42', 'X-Real-IP': '203.0.113.99',
+  } });
+  assert.equal(denied.status, 401);
+  assert.deepEqual(logs.forResponse(denied).map(({ event, client_ip }) => [event, client_ip]), [['http.request', '203.0.113.42']]);
+  const success = await f.post('/v1/search', { query: '级别过滤' });
+  assert.equal(success.status, 200);
+  assert.equal(logs.forResponse(success).length, 0);
+  const disabled = captureLogs();
+  const silent = await fixture(t, { logger: disabled.logger });
+  assert.equal((await silent.post('/v1/search', { query: '关闭访问日志' }, { token: null })).status, 401);
+  assert.deepEqual(disabled.events, []);
+});
+
+test('透传流在上游已返回 200 后断开时记录上下游状态', { timeout: 3000 }, async (t) => {
+  const logs = captureLogs();
+  let upstream;
+  const f = await fixture(t, { logger: logs.logger, env: { ACCESS_LOG: 'on' }, model(res) {
+    upstream = res;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: 暂时收到的内容\n\n');
+  } });
+  const response = await f.post(paths.chat, input('chat', '普通聊天', { stream: true }));
+  const reader = response.body.getReader();
+  assert.equal((await reader.read()).done, false);
+  upstream.destroy();
+  await assert.rejects(reader.read(), TypeError);
+  const id = response.headers.get('x-web-gateway-id');
+  const summary = await logs.waitFor(({ event, request_id }) => event === 'http.request' && request_id === id);
+  assert.equal(summary?.status_code, 200);
+  assert.equal(summary?.error_status_code, 502);
+  assert.equal(summary?.error_code, 'upstream_stream_interrupted');
+  assert.equal(summary?.outcome, 'error');
 });
 
 test('搜索总时限限制连续切换的渠道', async (t) => {
@@ -1136,8 +1290,9 @@ test('MCP 联网总时限以工具错误返回', async (t) => {
 
 test('联网 SSE 保活后仍使用各自协议结束或报告续答错误', async (t) => {
   for (const [protocol, path] of Object.entries(paths)) {
+    const logs = captureLogs();
     const f = await fixture(t, {
-      env: { SSE_HEARTBEAT_MS: '20', SEARCH_CACHE_SECONDS: '0' },
+      logger: logs.logger, env: { ACCESS_LOG: 'on', SSE_HEARTBEAT_MS: '20', SEARCH_CACHE_SECONDS: '0' },
       search() { return new Promise((resolve) => setTimeout(() => resolve(Response.json({ results: [HIT] })), 65)); },
       model(res, kind, _body, count) {
         if (count % 2 === 1) {
@@ -1162,6 +1317,16 @@ test('联网 SSE 保活后仍使用各自协议结束或报告续答错误', asy
     assert.match(error, /^: keep-alive/);
     assert.match(error, /New API 续答失败（HTTP 503）/);
     if (protocol !== 'chat') assert.match(error, /event: error/);
+    const records = logs.forResponse(failed);
+    const summary = records.filter(({ event }) => event === 'http.request');
+    assert.equal(summary.length, 1);
+    assert.equal(summary[0].status_code, 200);
+    assert.equal(summary[0].error_status_code, 503);
+    assert.equal(summary[0].error_code, 'upstream_model_error');
+    assert.equal(summary[0].outcome, 'error');
+    assert.deepEqual(records.filter(({ event }) => event === 'upstream.response')
+      .map(({ model_round, status_code }) => [model_round, status_code]), [[1, 200], [2, 503]]);
+    assert.doesNotMatch(JSON.stringify(records), /续答模拟异常|测试保活|请联网查公告/);
   }
 });
 

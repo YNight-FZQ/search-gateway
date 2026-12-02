@@ -262,13 +262,14 @@ export function createPageService(settings, { resolver = lookup, request = reque
     } catch (error) {
       const { current, verified } = state;
       signal.throwIfAborted();
-      if (deadline.aborted) throw new GatewayError(504, '读取网页正文超时', 'url_not_accessible');
+      if (deadline.aborted) throw new GatewayError(504, '读取网页正文超时', 'url_not_accessible', 'fetch_timeout');
       if ([400, 403, 413, 415, 429].includes(error.status)) throw error;
       if (extract && settings.extractFallback && verified && options.useCache !== false && !current.search &&
         !options.allow?.length && !options.block?.length && (!options.format || options.format === 'markdown')) {
         // 只有直接抓取已验证地址，且调用者没有要求限制跳转或绕过缓存时，才委托配置的提取服务。
         try {
-          const result = await extract(current.href, deadline, options.owner);
+          options.observe?.({ event: 'fetch.fallback', operation: 'fetch', provider: 'direct', status_code: error.status });
+          const result = await extract(current.href, deadline, options.owner, options.observe);
           if (result) {
             parsed = { title: result.title || current.hostname, content: result.content, format: result.format,
               links: [], truncated: result.truncated };
@@ -276,7 +277,7 @@ export function createPageService(settings, { resolver = lookup, request = reque
           }
         } catch (fallback) {
           signal.throwIfAborted();
-          if (deadline.aborted) throw new GatewayError(504, '读取网页正文超时', 'url_not_accessible');
+          if (deadline.aborted) throw new GatewayError(504, '读取网页正文超时', 'url_not_accessible', 'fetch_timeout');
           if (fallback.status === 403) throw fallback;
         }
       }

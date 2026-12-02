@@ -36,7 +36,7 @@ export function createAdminHandler({ adminKey, store, searchBackend, usage, appl
     const key = /^Bearer\s+([!-~]{1,512})$/i.exec(req.headers.authorization ?? '')?.[1];
     if (!key || !timingSafeEqual(expected, Buffer.from(tokenOwner(key), 'hex'))) {
       res.setHeader('WWW-Authenticate', 'Bearer realm="gateway-admin"');
-      throw new GatewayError(401, '管理员密钥缺失或不正确');
+      throw new GatewayError(401, '管理员密钥缺失或不正确', undefined, 'admin_auth_required');
     }
     if (req.method === 'GET' && route === '/api/config') return sendJson(res, 200, configuration());
     if (req.method === 'GET' && route === '/api/runtime') return sendJson(res, 200, usage.runtimeStatus());

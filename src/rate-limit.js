@@ -1,6 +1,6 @@
 import { GatewayError } from './settings.js';
 
-export function minuteLimiter(limit, message) {
+export function minuteLimiter(limit, message, logCode) {
   const windows = new Map();
   return (owner) => {
     const now = Date.now();
@@ -11,7 +11,7 @@ export function minuteLimiter(limit, message) {
       windows.set(owner, window);
       if (windows.size > 4096) windows.delete(windows.keys().next().value);
     }
-    if (window.count >= limit) throw new GatewayError(429, message, 'too_many_requests');
+    if (window.count >= limit) throw new GatewayError(429, message, 'too_many_requests', logCode);
     window.count++;
   };
 }

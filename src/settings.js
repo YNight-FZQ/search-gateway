@@ -1,10 +1,11 @@
 import { readTrustedProxies } from './client-ip.js';
 
 export class GatewayError extends Error {
-  constructor(status, message, toolCode) {
+  constructor(status, message, toolCode, logCode) {
     super(message);
     this.status = status;
     this.toolCode = toolCode;
+    this.logCode = logCode;
   }
 }
 
@@ -100,6 +101,12 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
     }
     return url.origin;
   }));
+  const logLevel = env.LOG_LEVEL || 'info';
+  if (!['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'silent'].includes(logLevel)) {
+    throw new Error('LOG_LEVEL 只接受 trace、debug、info、warn、error、fatal、silent');
+  }
+  const logClientIp = env.LOG_CLIENT_IP || 'off';
+  if (!['on', 'off'].includes(logClientIp)) throw new Error('LOG_CLIENT_IP 只接受 on、off');
 
   return {
     newApi,
@@ -133,6 +140,8 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
     directRate: integer('DIRECT_REQUESTS_PER_MINUTE', 60, 1, 6000),
     webRate: integer('WEB_OPERATIONS_PER_MINUTE', 60, 1, 6000),
     accessLog: env.ACCESS_LOG !== 'off',
+    logLevel,
+    logClientIp: logClientIp === 'on',
     autoSearch,
   };
 }

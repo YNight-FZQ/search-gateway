@@ -3,13 +3,12 @@ import { GatewayError } from './settings.js';
 
 export const directPaths = new Set(['/v1/search', '/v1/fetch', '/v1/tools/search', '/v1/tools/fetch', '/coding/v1/search', '/coding/v1/fetch', '/v1/alpha/search']);
 
-export async function directResult(path, body, { searchService, pages, codexSearch, owner, signal, maxCalls, observe }) {
-  if (path === '/v1/alpha/search') return codexSearch(body, owner, signal, observe);
+export async function directResult(path, body, { searchService, pages, codexSearch, owner, signal, maxCalls }) {
+  if (path === '/v1/alpha/search') return codexSearch(body, owner, signal, { searchService, pages });
   if (Array.isArray(body.allowed_domains) && !body.allowed_domains.length) throw new GatewayError(400, '允许域名列表不能为空');
   const options = { owner, allow: body.allowed_domains, block: body.blocked_domains,
     cachedOnly: cacheOnly(body.external_web_access), maxChars: body.char_limit, format: body.format, useCache: body.use_cache,
-    timeout: body.timeout_seconds,
-    observe: observe ? (provider, elapsed, status) => observe('搜索尝试', provider, elapsed, status) : undefined };
+    timeout: body.timeout_seconds };
   if (path.endsWith('/fetch')) {
     if (body.use_cache != null && typeof body.use_cache !== 'boolean') throw new GatewayError(400, 'use_cache 必须为布尔值');
     if (path === '/v1/fetch' && Array.isArray(body.urls)) {
