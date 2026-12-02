@@ -12,7 +12,7 @@
 image: ghcr.io/ynight-fzq/search-gateway:latest
 ```
 
-`latest` 跟随正式版本，指定 `:0.2.1` 可固定到对应版本。使用 WUD（容器更新监控器）跟随 `latest` 时，为网关容器加上 `wud.watch=true` 和 `wud.watch.digest=true`。自动更新由 WUD 中已配置的 Docker 触发器执行。 [WUD 更新触发器](https://github.com/getwud/wud/blob/9.8.0/website/docs/configuration/triggers/README.md)
+`latest` 跟随正式版本，指定 `:0.2.2` 可固定到对应版本。使用 WUD（容器更新监控器）跟随 `latest` 时，为网关容器加上 `wud.watch=true` 和 `wud.watch.digest=true`。自动更新由 WUD 中已配置的 Docker 触发器执行。 [WUD 更新触发器](https://github.com/getwud/wud/blob/9.8.0/website/docs/configuration/triggers/README.md)
 
 从源码部署的步骤如下。
 
