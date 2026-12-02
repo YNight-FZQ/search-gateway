@@ -19,6 +19,7 @@
     "pino": "10.4.0",
     "robots-parser": "3.1.2",
     "turndown": "7.2.5",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
     "zod": "4.6.7"
   }
 }

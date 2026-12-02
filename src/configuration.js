@@ -7,9 +7,13 @@ import { GatewayError, parseHttpAddress } from './settings.js';
 export const URL_CHANNELS = new Set(['searxng', 'custom']);
 const KEYLESS_CHANNELS = new Set(['searxng', 'custom', 'keenable']);
 export const tokenOwner = (token) => token ? createHash('sha256').update(token).digest('hex') : '';
+export const KEY_FORMAT = /^[!-~]+$/;
+export const MAX_KEY_LENGTH = 4096;
+export const MAX_KEY_REMARK = 500;
+export const MAX_CHANNEL_KEYS = 256;
 
 function mask(secret) {
-  return '••••' + (secret.length > 8 ? secret.slice(-4) : '');
+  return '••••' + (secret.length > 4 ? secret.slice(-4) : '');
 }
 
 export function configurationFile(env = process.env) {
@@ -53,10 +57,10 @@ export function materializeConfiguration(data, adminKey) {
     usageAdminOwners: new Set(activeKeys.filter((key) => key.usageAdmin).map((key) => key.hash)) };
 }
 
-const MAX_CHANNEL_KEYS = 256;
 const MAX_GATEWAY_KEYS = 4096;
 const keyInput = z.object({ id: z.uuid().optional(), label: z.string().trim().max(80), enabled: z.boolean(),
-  secret: z.string().trim().min(1).max(4096).regex(/^[!-~]+$/).optional(), imported: z.boolean().optional() });
+  remark: z.string().trim().max(MAX_KEY_REMARK).optional(),
+  secret: z.string().trim().min(1).max(MAX_KEY_LENGTH).regex(KEY_FORMAT).optional(), imported: z.boolean().optional() });
 const updateInput = z.object({ revision: z.number().int().nonnegative(),
   channels: z.array(z.object({ id: z.string(), enabled: z.boolean(), baseUrl: z.string().trim().max(2048), keyless: z.boolean(),
     keys: z.array(keyInput).max(MAX_CHANNEL_KEYS * 2) })).max(20),
@@ -82,11 +86,12 @@ function resolveKeys(items, original, gateway) {
     }
     const id = item.id ?? randomUUID();
     const label = item.label || `${gateway ? '客户端密钥' : '密钥'} ${keys.length + 1}`;
+    const record = { id, label, enabled: item.enabled, remark: item.remark ?? previous?.remark ?? '' };
     seenIds.add(id);
     seenKeys.add(value);
-    keys.push(gateway ? { id, label, enabled: item.enabled, hash: value,
+    keys.push(gateway ? { ...record, hash: value,
       masked: item.secret ? mask(item.secret) : previous.masked, usageAdmin: item.usageAdmin }
-      : { id, label, enabled: item.enabled, secret: value });
+      : { ...record, secret: value });
   }
   const limit = gateway ? MAX_GATEWAY_KEYS : MAX_CHANNEL_KEYS;
   if (keys.length > limit) {
@@ -125,9 +130,10 @@ export function adminConfiguration(current, searchBackend) {
   return { revision: current.revision,
     channels: current.data.channels.map(({ id, enabled, baseUrl, keyless, keys }) => ({ id, enabled, baseUrl, keyless,
       hasBaseUrl: URL_CHANNELS.has(id), allowsKeyless: KEYLESS_CHANNELS.has(id), active: searchBackend.activeProviders().includes(id),
-      keys: keys.map(({ id: keyId, label, enabled: keyEnabled, secret }) => ({ id: keyId, label, enabled: keyEnabled,
-        masked: mask(secret), ...searchBackend.keyStatus(id, secret) })) })),
-    gatewayKeys: current.data.gatewayKeys.map(({ id, label, enabled, masked, usageAdmin }) => ({ id, label, enabled, masked, usageAdmin })),
+      keys: keys.map(({ id: keyId, label, enabled: keyEnabled, remark, secret }) => ({ id: keyId, label, enabled: keyEnabled,
+        remark: remark ?? '', masked: mask(secret), ...searchBackend.keyStatus(id, secret) })) })),
+    gatewayKeys: current.data.gatewayKeys.map(({ id, label, enabled, masked, remark, usageAdmin }) =>
+      ({ id, label, enabled, masked, remark: remark ?? '', usageAdmin })),
   };
 }
 

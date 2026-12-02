@@ -1,12 +1,19 @@
+import { CHANNEL_REFERENCE } from './channel-reference.js';
+
 const PREFIX = '/gateway-admin/api';
-const NAMES = {
-  tavily: 'Tavily', brave: 'Brave', exa: 'Exa', searxng: 'SearXNG', firecrawl: 'Firecrawl', linkup: 'Linkup',
-  parallel: 'Parallel', serpsearch: 'SerpSearch', keenable: 'Keenable', outcrawl: 'Outcrawl', tinyfish: 'TinyFish', custom: '自定义接口',
-};
+const NAMES = Object.fromEntries(Object.entries(CHANNEL_REFERENCE).map(([id, channel]) => [id, channel.name]));
 const $ = (id) => document.getElementById(id);
 const numbers = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 3 });
 const KEY_FORMAT = /^[!-~]+$/;
-let adminKey = '';
+const SESSION_KEY = 'search-gateway.admin-session';
+const THEME_KEY = 'search-gateway.theme';
+const IMPORT_FILE_TYPES = {
+  csv: 'text/csv',
+  tsv: 'text/tab-separated-values',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+};
+let adminToken = '';
 let config;
 let selected;
 let pane = 'channels';
@@ -48,11 +55,23 @@ function notify(id, text, kind = '') {
   item.classList.toggle('success', kind === 'success');
 }
 
-async function request(path, method = 'GET', body) {
-  const headers = { Authorization: 'Bearer ' + adminKey };
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
+function getStoredValue(storage, key) {
+  try { return window[storage].getItem(key) ?? ''; }
+  catch { return ''; }
+}
+
+function setStoredValue(storage, key, value) {
+  try {
+    if (value) window[storage].setItem(key, value);
+    else window[storage].removeItem(key);
+  } catch {}
+}
+
+async function request(path, method = 'GET', body, { token = adminToken, type = 'application/json' } = {}) {
+  const headers = { Authorization: 'Bearer ' + token };
+  if (body !== undefined) headers['Content-Type'] = type;
   const response = await fetch(PREFIX + path, { method, headers, cache: 'no-store', redirect: 'error',
-    body: body === undefined ? undefined : JSON.stringify(body) });
+    body: type === 'application/json' ? JSON.stringify(body) : body });
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) {
     const error = new Error(data?.error?.message || '后台请求失败，请检查连接');
@@ -63,14 +82,20 @@ async function request(path, method = 'GET', body) {
 }
 
 function showLogin(message = '') {
-  adminKey = '';
+  adminToken = '';
+  setStoredValue('sessionStorage', SESSION_KEY, '');
   config = undefined;
   dirty = false;
   quotas.clear();
   pane = 'channels';
   selected = undefined;
+  for (const id of ['key-dialog', 'bulk-key-dialog', 'provider-import-dialog']) {
+    if ($(id).open) $(id).close();
+  }
   $('key-value').value = '';
   $('bulk-key-values').value = '';
+  $('provider-import-text').value = '';
+  $('provider-import-file').value = '';
   $('channel-detail').replaceChildren();
   $('gateway-list').replaceChildren();
   $('channel-list').replaceChildren();
@@ -89,6 +114,11 @@ function showLogin(message = '') {
 function syncActions() {
   $('save').disabled = !dirty || busy;
   $('reload').disabled = busy;
+  $('import-channel-table').disabled = busy;
+  $('import-channel-table').hidden = pane !== 'channels';
+  $('apply-provider-import').disabled = busy;
+  $('provider-import-file').disabled = busy;
+  $('provider-import-text').disabled = busy || Boolean($('provider-import-file').files?.length);
   $('refresh-quotas').disabled = dirty || busy;
   $('refresh-quotas').hidden = pane !== 'channels';
   $('refresh-runtime').disabled = busy;
@@ -112,6 +142,53 @@ function channelStatus(channel) {
 
 function badge(text, kind) {
   return node('span', text, ['badge', kind].filter(Boolean).join(' '));
+}
+
+function maskedKey(key) {
+  if (!key.secret) return key.masked;
+  return '••••' + (key.secret.length > 4 ? key.secret.slice(-4) : '');
+}
+
+async function writeClipboard(loadSecret) {
+  if (navigator.clipboard?.write && typeof ClipboardItem === 'function') {
+    try {
+      const content = loadSecret.then((secret) => new Blob([secret], { type: 'text/plain' }));
+      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': content })]);
+      return;
+    } catch {}
+  }
+  const secret = await loadSecret;
+  if (navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(secret); return; }
+    catch {}
+  }
+  const focus = document.activeElement;
+  const input = node('textarea', undefined, 'clipboard-input');
+  input.readOnly = true;
+  input.tabIndex = -1;
+  input.value = secret;
+  document.body.append(input);
+  input.focus();
+  input.select();
+  try {
+    if (!document.execCommand('copy')) throw new Error('无法写入浏览器剪贴板');
+  } finally {
+    input.value = '';
+    input.remove();
+    focus?.focus();
+  }
+}
+
+async function copyKey(key, channel) {
+  try {
+    const secret = key.secret ? Promise.resolve(key.secret)
+      : request('/copy-key', 'POST', { channel: channel.id, keyId: key.id }).then((data) => data.secret);
+    await writeClipboard(secret);
+    notify('notice', '密钥已复制', 'success');
+  } catch (error) {
+    if (error.status === 401) showLogin(error.message);
+    else notify('notice', error.message, 'error');
+  }
 }
 
 function renderChannelList() {
@@ -205,7 +282,9 @@ function renderKeys(container, list, channel) {
     const row = node('div', undefined, 'key-row');
     const meta = node('div', undefined, 'key-meta');
     const label = key.label || `${channel ? '密钥' : '客户端密钥'} ${index + 1}`;
-    meta.append(node('strong', label), node('span', key.secret ? '新密钥待保存' : key.masked, 'masked'));
+    meta.append(node('strong', label), node('span', maskedKey(key), 'masked'));
+    if (key.secret) meta.append(node('small', '待保存'));
+    if (key.remark) meta.append(node('small', key.remark, 'key-remark'));
     if (channel && key.lastStatus != null && !key.secret) {
       const result = typeof key.lastStatus === 'number' ? `HTTP ${key.lastStatus}` : key.lastStatus;
       const when = key.lastAttemptAt ? ' · ' + new Date(key.lastAttemptAt).toLocaleString('zh-CN') : '';
@@ -218,6 +297,7 @@ function renderKeys(container, list, channel) {
     const actions = node('div', undefined, 'actions');
     const status = !key.enabled ? ['已停用', ''] : key.cooldownUntil && !key.secret ? ['冷却中', 'paused'] : ['已启用', 'live'];
     actions.append(badge(...status));
+    if (channel || key.secret) actions.append(button('复制密钥', () => void copyKey(key, channel)));
     if (channel) actions.append(button('测试', () => testKey(channel, key), { disabled: !key.id || Boolean(key.secret) }));
     actions.append(button('编辑', () => openKeyDialog(list, index, !channel)), button('删除', () => {
       list.splice(index, 1); changed(); render();
@@ -272,7 +352,8 @@ function openKeyDialog(list, index, gateway) {
   $('key-value').value = '';
   $('key-value').required = !key;
   $('key-value').placeholder = key ? '留空保留现有密钥' : '';
-  $('key-help').textContent = key ? `当前显示 ${key.secret ? '新密钥待保存' : key.masked}` : '保存后列表会显示脱敏值。';
+  $('key-help').textContent = key ? `当前密钥 ${maskedKey(key)}` : '列表仅显示密钥末四位。';
+  $('key-remark').value = key?.remark ?? '';
   $('key-enabled').checked = key?.enabled ?? true;
   $('quota-toggle').hidden = !gateway;
   $('key-usage-admin').checked = key?.usageAdmin ?? false;
@@ -289,18 +370,43 @@ function openBulkKeyDialog(list, channel) {
   $('bulk-key-dialog').showModal();
 }
 
+function prepareBulkKeys(list, entries, gateway = false) {
+  const seen = new Set(list.map((key) => key.secret));
+  const additions = [];
+  for (const { secret, remark } of entries) {
+    if (seen.has(secret)) continue;
+    seen.add(secret);
+    const key = { secret, remark, label: '', enabled: true, imported: true };
+    if (gateway) key.usageAdmin = false;
+    additions.push(key);
+  }
+  const limit = gateway ? 4096 : 256;
+  if (list.filter((key) => key.imported).length + additions.length > limit) {
+    throw new Error(`每张列表最多可保存 ${limit} 枚密钥，请减少本次导入数量`);
+  }
+  return additions;
+}
+
+function showImported(dialog, added, skipped) {
+  $(dialog).close();
+  changed(); render();
+  const duplicates = skipped ? `，跳过 ${skipped} 枚重复密钥` : '';
+  notify('notice', `已加入 ${added} 枚密钥${duplicates}。点击「保存配置」使其生效。`, 'success');
+  if (!busy) $('save').focus();
+}
+
 function configurationKeys(data) {
   return data.channels.flatMap((channel) => channel.keys).concat(data.gatewayKeys);
 }
 
-async function update(work) {
+async function update(work, notice = 'notice') {
   if (busy) return;
   busy = true;
   syncActions();
   try { await work(); }
   catch (error) {
     if (error.status === 401) showLogin(error.message);
-    else notify('notice', error.message, 'error');
+    else notify(notice, error.message, 'error');
   } finally { busy = false; syncActions(); }
 }
 
@@ -315,25 +421,41 @@ function testKey(channel, key) {
   });
 }
 
-$('sign-in-form').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  adminKey = $('admin-key').value.trim();
+async function enterWorkspace(key) {
   $('admin-key').value = '';
+  $('admin-key').disabled = true;
   $('sign-in-button').disabled = true;
-  notify('login-notice', '正在验证密钥');
+  notify('login-notice', key ? '正在验证密钥' : '正在恢复登录');
   try {
+    if (key) {
+      const session = await request('/session', 'POST', undefined, { token: key });
+      adminToken = session.token;
+    }
     config = await request('/config');
+    setStoredValue('sessionStorage', SESSION_KEY, adminToken);
     $('sign-in').hidden = true;
     $('workspace').hidden = false;
     notify('notice', '');
     render();
   } catch (error) { showLogin(error.message); }
-  finally { $('sign-in-button').disabled = false; }
+  finally {
+    $('sign-in-button').disabled = false;
+    $('admin-key').disabled = false;
+    if (!$('sign-in').hidden) $('admin-key').focus();
+  }
+}
+
+$('sign-in-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (!$('sign-in-button').disabled) void enterWorkspace($('admin-key').value.trim());
 });
 $('tab-channels').addEventListener('click', () => { pane = 'channels'; render(); });
 $('tab-keys').addEventListener('click', () => { pane = 'keys'; render(); });
 $('sign-out').addEventListener('click', () => {
-  if (!dirty || window.confirm('放弃待保存的修改并退出？')) showLogin();
+  if (dirty && !window.confirm('放弃待保存的修改并退出？')) return;
+  const token = adminToken;
+  showLogin();
+  void request('/session', 'DELETE', undefined, { token }).catch(() => {});
 });
 $('reload').addEventListener('click', () => {
   if (dirty && !window.confirm('放弃待保存的修改并重新加载？')) return;
@@ -370,7 +492,7 @@ $('refresh-quotas').addEventListener('click', () => void update(async () => {
   notify('notice', quotas.size ? `已读取 ${quotas.size} 枚密钥的额度信息` : '当前渠道暂无可读额度');
 }));
 $('runtime-view').addEventListener('toggle', () => {
-  if ($('runtime-view').open && adminKey) void update(renderRuntime);
+  if ($('runtime-view').open && adminToken) void update(renderRuntime);
 });
 $('refresh-runtime').addEventListener('click', () => void update(renderRuntime));
 $('add-gateway-key').addEventListener('click', () => openKeyDialog(config.gatewayKeys, undefined, true));
@@ -384,7 +506,8 @@ $('key-form').addEventListener('submit', (event) => {
   if (secret && !KEY_FORMAT.test(secret)) { notify('key-notice', '密钥只能使用无空格的 ASCII 字符', 'error'); return; }
   if (index === undefined && !secret) { notify('key-notice', '请填写完整密钥', 'error'); return; }
   const previous = list[index];
-  const key = { ...previous, label: $('key-label').value.trim() || previous?.label || '新密钥', enabled: $('key-enabled').checked };
+  const key = { ...previous, label: $('key-label').value.trim() || previous?.label || '新密钥',
+    remark: $('key-remark').value.trim(), enabled: $('key-enabled').checked };
   if (secret) key.secret = secret;
   if (gateway) key.usageAdmin = $('key-usage-admin').checked;
   if (index === undefined) list.push(key);
@@ -405,24 +528,100 @@ $('bulk-key-form').addEventListener('submit', (event) => {
     notify(notice, `第 ${invalid + 1} 枚密钥须为 1 到 4096 个无空格的 ASCII 字符`, 'error');
     return;
   }
-  if (secrets.includes(adminKey)) { notify(notice, '请移除与管理员密钥相同的项', 'error'); return; }
-  const draftSecrets = new Set(list.map((key) => key.secret));
-  const additions = [...new Set(secrets)].filter((secret) => !draftSecrets.has(secret));
-  if (!additions.length) { notify(notice, '这些密钥已在草稿中', 'error'); return; }
-  const limit = gateway ? 4096 : 256;
-  if (list.filter((key) => key.imported).length + additions.length > limit) {
-    notify(notice, `每张列表最多可保存 ${limit} 枚密钥，请减少本次导入数量`, 'error');
+  try {
+    const additions = prepareBulkKeys(list, secrets.map((secret) => ({ secret, remark: '' })), gateway);
+    if (!additions.length) { notify(notice, '这些密钥已在草稿中', 'error'); return; }
+    list.push(...additions);
+    showImported('bulk-key-dialog', additions.length, secrets.length - additions.length);
+  } catch (error) {
+    notify(notice, error.message, 'error');
+  }
+});
+
+const exampleChannel = $('provider-example-channel');
+for (const [id, name] of Object.entries(NAMES)) {
+  const option = node('option', name);
+  option.value = id;
+  exampleChannel.append(option);
+}
+
+function renderProviderExample() {
+  const { example, note, docs } = CHANNEL_REFERENCE[exampleChannel.value];
+  $('provider-example-key').textContent = example;
+  $('provider-example-note').textContent = note ?? '请填写此渠道签发的完整密钥。';
+  const link = $('provider-example-docs');
+  link.hidden = !docs;
+  if (docs) link.href = docs;
+}
+
+exampleChannel.addEventListener('change', renderProviderExample);
+$('import-channel-table').addEventListener('click', () => {
+  notify('provider-import-notice', '');
+  if (Object.hasOwn(NAMES, selected)) exampleChannel.value = selected;
+  renderProviderExample();
+  $('provider-import-dialog').showModal();
+});
+$('provider-import-file').addEventListener('change', syncActions);
+$('cancel-provider-import').addEventListener('click', () => $('provider-import-dialog').close());
+$('provider-import-dialog').addEventListener('close', () => {
+  $('provider-import-file').value = '';
+  $('provider-import-text').value = '';
+  syncActions();
+});
+$('provider-import-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const file = $('provider-import-file').files?.[0];
+  const text = $('provider-import-text').value.trim();
+  const notice = 'provider-import-notice';
+  if (!file && !text) { notify(notice, '请选择文件或粘贴表格', 'error'); return; }
+  const extension = file?.name.split('.').at(-1).toLowerCase();
+  if (file && !Object.hasOwn(IMPORT_FILE_TYPES, extension)) {
+    notify(notice, '请选择 CSV、TSV 或 Excel 文件', 'error');
     return;
   }
-  for (const secret of additions) {
-    const key = { secret, label: '', enabled: true, imported: true };
-    if (gateway) key.usageAdmin = false;
-    list.push(key);
-  }
-  $('bulk-key-dialog').close();
-  changed(); render();
-  const skipped = secrets.length - additions.length;
-  const duplicates = skipped ? `，跳过 ${skipped} 枚重复密钥` : '';
-  notify('notice', `已加入 ${additions.length} 枚密钥${duplicates}。点击「保存配置」使其生效。`, 'success');
-  $('save').focus();
+  const type = file ? IMPORT_FILE_TYPES[extension] : 'text/plain';
+  void update(async () => {
+    notify(notice, '正在读取表格');
+    const { entries } = await request('/import', 'POST', file ?? text, { type });
+    if (!$('provider-import-dialog').open) return;
+    const groups = new Map();
+    for (const entry of entries) {
+      if (!groups.has(entry.provider)) groups.set(entry.provider, []);
+      groups.get(entry.provider).push(entry);
+    }
+    const planned = [];
+    let added = 0;
+    for (const channel of config.channels) {
+      const rows = groups.get(channel.id);
+      if (!rows) continue;
+      const keys = prepareBulkKeys(channel.keys, rows);
+      planned.push({ list: channel.keys, keys });
+      added += keys.length;
+    }
+    if (!added) { notify(notice, '这些密钥已在草稿中', 'error'); return; }
+    for (const { list, keys } of planned) list.push(...keys);
+    showImported('provider-import-dialog', added, entries.length - added);
+  }, notice);
 });
+
+const themeSelectors = document.querySelectorAll('[data-theme-select]');
+const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
+let theme = getStoredValue('localStorage', THEME_KEY);
+if (theme !== 'light' && theme !== 'dark') theme = 'system';
+function applyTheme() {
+  const automaticTheme = systemTheme.matches ? 'dark' : 'light';
+  document.documentElement.dataset.theme = theme === 'system' ? automaticTheme : theme;
+  for (const select of themeSelectors) select.value = theme;
+}
+for (const select of themeSelectors) {
+  select.addEventListener('change', () => {
+    theme = select.value;
+    setStoredValue('localStorage', THEME_KEY, theme);
+    applyTheme();
+  });
+}
+systemTheme.addEventListener('change', applyTheme);
+applyTheme();
+
+adminToken = getStoredValue('sessionStorage', SESSION_KEY);
+if (adminToken) void enterWorkspace();

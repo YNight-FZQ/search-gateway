@@ -31,7 +31,8 @@ const ROOT_ALIASES = new Set(['/chat/completions', '/responses', '/responses/com
 const KNOWN_PROXY_PATHS = new Set(['/v1/models', '/v1/responses/compact', '/v1/messages/count_tokens']);
 const NEW_API_TOOL_PATHS = new Set(['/v1/alpha/search', '/v1/tools/search', '/v1/tools/fetch']);
 const ADMIN_LOG_PATHS = new Set(['/gateway-admin', '/gateway-admin/api/config', '/gateway-admin/api/runtime',
-  '/gateway-admin/api/quotas', '/gateway-admin/api/test']);
+  '/gateway-admin/api/quotas', '/gateway-admin/api/test', '/gateway-admin/api/session',
+  '/gateway-admin/api/import', '/gateway-admin/api/copy-key']);
 const HOP_HEADERS = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
 const unpackBody = { gzip: promisify(gunzip), br: promisify(brotliDecompress), deflate: promisify(inflate) };
 const PENDING_LIMIT = 128;

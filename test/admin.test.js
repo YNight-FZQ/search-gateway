@@ -4,7 +4,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { openConfigurationStore } from '../src/configuration.js';
+import { read, utils, write } from 'xlsx';
+import { CHANNEL_REFERENCE } from '../src/admin/channel-reference.js';
+import { KEY_FORMAT, MAX_CHANNEL_KEYS, openConfigurationStore } from '../src/configuration.js';
 import { createGateway } from '../src/server.js';
 import { readSettings } from '../src/settings.js';
 
@@ -53,10 +55,10 @@ async function start(t, file, values = {}, model) {
     return closing;
   }
   t.after(close);
-  function request(path, { method = 'GET', token, body, headers = {} } = {}) {
+  function request(path, { method = 'GET', token, body, raw, headers = {} } = {}) {
     if (token !== undefined) headers.Authorization = 'Bearer ' + token;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
-    return fetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    return fetch(base + path, { method, headers, body: raw ?? JSON.stringify(body) });
   }
   const admin = (options = {}, route = '/api/config') => request(ADMIN_PREFIX + route, { token: ADMIN, ...options });
   const search = (token, query = '公告验证') => request('/v1/search', { token, method: 'POST', body: { query } });
@@ -126,6 +128,145 @@ test('运行状态由管理员读取，显示上游、流式首事件以及渠�
   assert.equal(tavily.fallbacks, 1);
   assert.equal(brave.successes, 1);
   assert.ok(brave.lastSuccessAt);
+});
+
+test('后台会话支持读取和复制渠道密钥，退出后立即失效', async (t) => {
+  const { directory, file } = dataFile();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = await start(t, file);
+  const sessionRoute = '/api/session';
+  const copyRoute = '/api/copy-key';
+  assert.equal((await f.admin({ method: 'POST', token: CLIENT }, sessionRoute)).status, 401);
+  const signedIn = await f.admin({ method: 'POST' }, sessionRoute);
+  assert.equal(signedIn.status, 200);
+  assert.equal(signedIn.headers.get('cache-control'), 'no-store');
+  const { token } = await signedIn.json();
+  assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(token, ADMIN);
+  const config = await (await f.admin({ token })).json();
+  const key = config.channels.find(({ id }) => id === 'tavily').keys[1];
+  assert.equal(key.masked, '••••' + TAVILY_OK.slice(-4));
+  assert.equal(key.secret, undefined);
+  const body = { channel: 'tavily', keyId: key.id };
+  for (const unauthorized of [undefined, CLIENT]) {
+    assert.equal((await f.admin({ method: 'POST', body, token: unauthorized }, copyRoute)).status, 401);
+  }
+  const copied = await f.admin({ method: 'POST', body, token }, copyRoute);
+  assert.equal(copied.status, 200);
+  assert.equal(copied.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await copied.json(), { secret: TAVILY_OK });
+  assert.equal((await f.admin({ method: 'POST', token }, sessionRoute)).status, 403);
+  assert.equal((await f.search(token)).status, 401);
+  assert.equal((await f.admin({ method: 'DELETE', token }, sessionRoute)).status, 200);
+  assert.equal((await f.admin({ token })).status, 401);
+});
+
+test('表格预览支持 CSV、粘贴和 Excel，保存后保留备注与密钥末四位', async (t) => {
+  const { directory, file } = dataFile();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = await start(t, file);
+  const excelType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  const preview = (type, raw, token = ADMIN) => f.admin({ method: 'POST', token, raw, headers: {
+    'Content-Type': type,
+  } }, '/api/import');
+  const expected = [
+    { provider: 'tavily', secret: '0001234', remark: '备用,保留前导零' },
+    { provider: 'brave', secret: 'fixture-brave-table-key', remark: '办公环境' },
+  ];
+  const book = utils.book_new();
+  utils.book_append_sheet(book, utils.aoa_to_sheet([
+    ['备注', '提供商', '秘钥'],
+    ['备用,保留前导零', 'TAVILY', '0001234'],
+    ['办公环境', 'Brave Search', 'fixture-brave-table-key'],
+  ]), '密钥');
+  const inputs = [
+    ['text/csv', '\uFEFF提供商,密钥,备注\r\nTavily,0001234,"备用,保留前导零"\r\nBrave,fixture-brave-table-key,办公环境'],
+    ['text/plain', '提供商\t密钥\t备注\nTavily\t0001234\t备用,保留前导零\n\nBrave\tfixture-brave-table-key\t办公环境'],
+    [excelType, write(book, { bookType: 'xlsx', type: 'buffer' })],
+    ['application/vnd.ms-excel', write(book, { bookType: 'biff8', type: 'buffer' })],
+  ];
+  assert.equal((await preview(...inputs[0], CLIENT)).status, 401);
+  for (const [type, raw] of inputs) {
+    const result = await preview(type, raw);
+    assert.equal(result.status, 200);
+    assert.deepEqual((await result.json()).entries, expected);
+  }
+  const unknown = await preview('text/plain', 'provider key remark\nunknown fixture-do-not-echo 测试');
+  assert.equal(unknown.status, 400);
+  const error = await unknown.text();
+  assert.match(error, /第 2 行的提供商未识别/);
+  assert.ok(!error.includes('fixture-do-not-echo'));
+
+  const draft = await (await f.admin()).json();
+  assert.equal(draft.revision, 0);
+  for (const { provider, secret, remark } of expected) {
+    draft.channels.find(({ id }) => id === provider).keys.push({ label: '', secret, remark, enabled: true, imported: true });
+  }
+  const saved = await f.admin({ method: 'PUT', body: draft });
+  assert.equal(saved.status, 200);
+  const savedText = await saved.text();
+  const savedDraft = JSON.parse(savedText);
+  for (const { provider, secret, remark } of expected) {
+    const key = savedDraft.channels.find(({ id }) => id === provider).keys.at(-1);
+    assert.equal(key.remark, remark);
+    assert.equal(key.masked, '••••' + secret.slice(-4));
+    assert.ok(!savedText.includes(secret));
+  }
+  const tavily = savedDraft.channels.find(({ id }) => id === 'tavily');
+  delete tavily.keys.at(-1).remark;
+  const oldEditorSave = await f.admin({ method: 'PUT', body: savedDraft });
+  assert.equal(oldEditorSave.status, 200);
+  assert.equal((await oldEditorSave.json()).channels.find(({ id }) => id === 'tavily').keys.at(-1).remark, expected[0].remark);
+});
+
+test('下载的 Excel 和 CSV 模板覆盖所有渠道，填写后可导入', async (t) => {
+  const { directory, file } = dataFile();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = await start(t, file);
+  const paths = ['/templates/channel-keys.xlsx', '/templates/channel-keys.csv'];
+  const [excel, csv] = await Promise.all(paths.map((path) => f.request(ADMIN_PREFIX + path)));
+  const excelType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  for (const [res, type] of [[excel, excelType], [csv, 'text/csv; charset=utf-8']]) {
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), type);
+    assert.match(res.headers.get('content-disposition'), /^attachment; filename=/);
+  }
+
+  const raw = Buffer.from(await excel.arrayBuffer());
+  const book = read(raw, { bookFiles: true, cellNF: true, sheetStubs: true });
+  const header = ['提供商', '密钥', '备注'];
+  assert.deepEqual(book.SheetNames, ['填写密钥', '渠道示例']);
+  const entry = book.Sheets['填写密钥'];
+  assert.deepEqual(utils.sheet_to_json(entry, { header: 1, blankrows: false }), [header]);
+  const { channels } = await (await f.admin()).json();
+  assert.deepEqual(Object.keys(CHANNEL_REFERENCE).sort(), channels.map(({ id }) => id).sort());
+  const lastRow = 1 + MAX_CHANNEL_KEYS * channels.length;
+  const reference = Object.values(CHANNEL_REFERENCE);
+  const sourceEnd = 5 + reference.length;
+  const guide = book.Sheets['渠道示例'];
+  assert.deepEqual(utils.sheet_to_json(guide, { header: 1, range: 'B6:C' + sourceEnd }),
+    reference.map(({ name, example }) => [name, example]));
+  assert.ok(reference.every(({ example }) => !KEY_FORMAT.test(example)));
+  assert.equal(entry.B2.z, '@');
+  assert.equal(entry['B' + lastRow].z, '@');
+  const validation = Buffer.from(book.files['xl/worksheets/sheet1.xml'].content).toString('utf8');
+  assert.ok(validation.includes('sqref="A2:A' + lastRow + '"'));
+  assert.match(validation, /<(?:\w+:)?formula1>SearchProviders<\/(?:\w+:)?formula1>/);
+  assert.equal(book.Workbook.Names.find(({ Name }) => Name === 'SearchProviders').Ref, "'渠道示例'!$B$6:$B$" + sourceEnd);
+
+  const csvText = Buffer.from(await csv.arrayBuffer()).toString('utf8');
+  assert.equal(csvText, '\uFEFF' + header.join(',') + '\n');
+  const preview = (type, body) => f.admin({ method: 'POST', raw: body, headers: { 'Content-Type': type } }, '/api/import');
+  assert.equal((await preview(excelType, raw)).status, 400);
+  assert.equal((await preview('text/csv', csvText)).status, 400);
+  const example = [['自定义接口', '00001822', '从模板导入']];
+  utils.sheet_add_aoa(entry, example, { origin: 'A2' });
+  const filledWorkbook = write(book, { bookType: 'xlsx', type: 'buffer' });
+  for (const [type, body] of [[excelType, filledWorkbook], ['text/csv', csvText + example[0].join(',')]]) {
+    const res = await preview(type, body);
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).entries, [{ provider: 'custom', secret: '00001822', remark: '从模板导入' }]);
+  }
 });
 
 test('批量保存跳过渠道和客户端的重复密钥，并优先保留已有记录', async (t) => {

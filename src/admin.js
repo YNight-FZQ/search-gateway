@@ -1,17 +1,28 @@
-import { timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { parseChannelKeyImport } from './admin-import.js';
 import { adminConfiguration, tokenOwner, URL_CHANNELS } from './configuration.js';
 import { GatewayError } from './settings.js';
 
 export const ADMIN_PATH = '/gateway-admin';
 export const isAdminPath = (path) => path === ADMIN_PATH || path.startsWith(ADMIN_PATH + '/');
+const ADMIN_SESSION_MS = 8 * 60 * 60 * 1000;
 
 export function createAdminHandler({ adminKey, store, searchBackend, usage, applyRouting, sendJson, readBody }) {
   const expected = Buffer.from(tokenOwner(adminKey), 'hex');
+  const sessions = new Map();
   const assets = new Map([
     ['', ['index.html', 'text/html; charset=utf-8']], ['/', ['index.html', 'text/html; charset=utf-8']],
     ['/app.js', ['app.js', 'text/javascript; charset=utf-8']], ['/style.css', ['style.css', 'text/css; charset=utf-8']],
-  ].map(([path, [name, type]]) => [path, { type, body: readFileSync(new URL('./admin/' + name, import.meta.url)) }]));
+    ['/channel-reference.js', ['channel-reference.js', 'text/javascript; charset=utf-8']],
+    ['/templates/channel-keys.xlsx', ['channel-keys-template.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', '搜索渠道密钥模板.xlsx']],
+    ['/templates/channel-keys.csv', ['channel-keys-template.csv', 'text/csv; charset=utf-8', '搜索渠道密钥模板.csv']],
+  ].map(([path, [name, type, download]]) => {
+    const body = readFileSync(new URL('./admin/' + name, import.meta.url));
+    const headers = { 'Content-Type': type, 'Content-Length': body.length };
+    if (download) headers['Content-Disposition'] = `attachment; filename="${name}"; filename*=UTF-8''${encodeURIComponent(download)}`;
+    return [path, { headers, body }];
+  }));
 
   async function json(req, limit) {
     if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) {
@@ -30,16 +41,49 @@ export function createAdminHandler({ adminKey, store, searchBackend, usage, appl
     const route = path.slice(ADMIN_PATH.length);
     const asset = assets.get(route);
     if (asset && (req.method === 'GET' || req.method === 'HEAD')) {
-      res.writeHead(200, { 'Content-Type': asset.type, 'Content-Length': asset.body.length });
+      res.writeHead(200, asset.headers);
       return res.end(req.method === 'GET' ? asset.body : undefined);
     }
     const key = /^Bearer\s+([!-~]{1,512})$/i.exec(req.headers.authorization ?? '')?.[1];
-    if (!key || !timingSafeEqual(expected, Buffer.from(tokenOwner(key), 'hex'))) {
+    const owner = tokenOwner(key);
+    const isAdministratorKey = Boolean(key && timingSafeEqual(expected, Buffer.from(owner, 'hex')));
+    const now = Date.now();
+    const expiresAt = sessions.get(owner) ?? 0;
+    if (expiresAt && expiresAt <= now) sessions.delete(owner);
+    if (!isAdministratorKey && expiresAt <= now) {
       res.setHeader('WWW-Authenticate', 'Bearer realm="gateway-admin"');
       throw new GatewayError(401, '管理员密钥缺失或不正确', undefined, 'admin_auth_required');
     }
+    if (route === '/api/session' && req.method === 'POST') {
+      if (!isAdministratorKey) throw new GatewayError(403, '创建登录会话需要管理员密钥');
+      for (const [session, expiry] of sessions) {
+        if (expiry <= now) sessions.delete(session);
+      }
+      const token = randomBytes(32).toString('base64url');
+      sessions.set(tokenOwner(token), now + ADMIN_SESSION_MS);
+      return sendJson(res, 200, { token });
+    }
+    if (route === '/api/session' && req.method === 'DELETE') {
+      sessions.delete(owner);
+      return sendJson(res, 200, { ok: true });
+    }
     if (req.method === 'GET' && route === '/api/config') return sendJson(res, 200, configuration());
     if (req.method === 'GET' && route === '/api/runtime') return sendJson(res, 200, usage.runtimeStatus());
+    if (req.method === 'POST' && route === '/api/import') {
+      const type = (req.headers['content-type'] ?? '').split(';', 1)[0].trim().toLowerCase();
+      const raw = await readBody(req, 1024 * 1024);
+      signal.throwIfAborted();
+      const entries = await parseChannelKeyImport(raw, type, store.read().data.channels, adminKey);
+      signal.throwIfAborted();
+      return sendJson(res, 200, { entries });
+    }
+    if (req.method === 'POST' && route === '/api/copy-key') {
+      const body = await json(req, 4096);
+      const channel = store.read().data.channels.find((entry) => entry.id === body?.channel);
+      const entry = channel?.keys.find((candidate) => candidate.id === body?.keyId);
+      if (!entry) throw new GatewayError(404, '未找到可复制的渠道密钥');
+      return sendJson(res, 200, { secret: entry.secret });
+    }
     if (req.method === 'PUT' && route === '/api/config') {
       const body = await json(req, 1024 * 1024);
       signal.throwIfAborted();
