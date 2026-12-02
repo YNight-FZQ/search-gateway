@@ -20,19 +20,31 @@ export function readTrustedProxies(value = '') {
   });
 }
 
+function socketIp(req) {
+  return parseIp(req.socket.remoteAddress?.split('%', 1)[0]);
+}
+
+function isTrusted(ip, trustedProxies) {
+  return trustedProxies.some(([network, bits]) => ip.kind() === network.kind() && ip.match(network, bits));
+}
+
+export function isTrustedProxy(req, trustedProxies) {
+  const peer = socketIp(req);
+  return Boolean(peer && isTrusted(peer, trustedProxies));
+}
+
 export function clientIpFor(req, trustedProxies) {
-  const peer = parseIp(req.socket.remoteAddress?.split('%', 1)[0]);
+  const peer = socketIp(req);
   if (!peer) return '';
-  const trusted = (ip) => trustedProxies.some(([network, bits]) => ip.kind() === network.kind() && ip.match(network, bits));
   const forwarded = req.headers['x-forwarded-for'];
-  if (!trusted(peer) || typeof forwarded !== 'string' || !forwarded.trim()) return peer.toString();
+  if (!isTrusted(peer, trustedProxies) || typeof forwarded !== 'string' || !forwarded.trim()) return peer.toString();
 
   // 仅越过名单中的代理，取从网关向外遇到的第一个客户端地址。
   let client = peer;
   for (const address of forwarded.split(',').reverse()) {
     client = parseIp(address.trim());
     if (!client) return peer.toString();
-    if (!trusted(client)) break;
+    if (!isTrusted(client, trustedProxies)) break;
   }
   return client.toString();
 }

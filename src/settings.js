@@ -18,6 +18,12 @@ export function parseHttpAddress(value, name) {
   return url;
 }
 
+function publicOrigin(value, name) {
+  const url = parseHttpAddress(value, name);
+  if (url.pathname !== '/') throw new Error(`${name} 仅填写访问协议、域名和端口`);
+  return url;
+}
+
 export function readSettings(env = process.env, { storedConfiguration = false } = {}) {
   const integer = (name, fallback, min, max) => {
     const value = Number(env[name] || fallback);
@@ -35,10 +41,14 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
   const newApi = httpUrl('NEW_API_BASE_URL');
   if (!newApi) throw new Error('请设置 NEW_API_BASE_URL');
   newApi.pathname = newApi.pathname.replace(/\/v1$/, '');
+  const newApiAuth = env.NEW_API_AUTH || 'off';
+  if (!['on', 'off'].includes(newApiAuth)) throw new Error('NEW_API_AUTH 只接受 on、off');
   const newApiWebProxy = env.NEW_API_WEB_PROXY || 'off';
   if (!['on', 'off'].includes(newApiWebProxy)) throw new Error('NEW_API_WEB_PROXY 只接受 on、off');
-  const newApiPublicUrl = httpUrl('NEW_API_PUBLIC_URL');
-  if (newApiPublicUrl && newApiPublicUrl.pathname !== '/') throw new Error('NEW_API_PUBLIC_URL 仅填写公网协议、域名和端口');
+  const singlePublicUrl = env.NEW_API_PUBLIC_URL?.trim();
+  const newApiPublicUrl = singlePublicUrl ? publicOrigin(singlePublicUrl, 'NEW_API_PUBLIC_URL') : null;
+  const newApiPublicOrigins = new Set((env.NEW_API_PUBLIC_URLS ?? '').split(',').map((value) => value.trim()).filter(Boolean)
+    .map((value) => publicOrigin(value, 'NEW_API_PUBLIC_URLS').origin));
   const newApiPublicMjImages = env.NEW_API_PUBLIC_MJ_IMAGES || 'off';
   if (!['on', 'off'].includes(newApiPublicMjImages)) throw new Error('NEW_API_PUBLIC_MJ_IMAGES 只接受 on、off');
 
@@ -46,7 +56,7 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
   if (adminKey && !/^[!-~]{1,512}$/.test(adminKey)) throw new Error('GATEWAY_ADMIN_KEY 须为 1 至 512 个无空格的 ASCII 字符');
   const seed = storedConfiguration ? {} : env;
   const gatewayApiKeys = [...new Set((seed.GATEWAY_API_KEYS ?? '').split(',').map((key) => key.trim()).filter(Boolean))];
-  if (!gatewayApiKeys.length && !adminKey && !storedConfiguration) {
+  if (!gatewayApiKeys.length && !adminKey && !storedConfiguration && newApiAuth !== 'on') {
     throw new Error('请在 GATEWAY_API_KEYS 中配置至少一个网关密钥，多个用英文逗号分隔');
   }
   const mcpUsageAdminKeys = [...new Set((seed.MCP_USAGE_ADMIN_KEYS ?? '').split(',').map((key) => key.trim()).filter(Boolean))];
@@ -110,8 +120,10 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
 
   return {
     newApi,
+    newApiAuth: newApiAuth === 'on',
     newApiWebProxy: newApiWebProxy === 'on',
     newApiPublicUrl,
+    newApiPublicOrigins,
     newApiPublicMjImages: newApiPublicMjImages === 'on',
     trustedProxies: readTrustedProxies(env.GATEWAY_TRUSTED_PROXIES),
     adminKey,

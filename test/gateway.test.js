@@ -413,6 +413,93 @@ test('普通转发和网页工具回合统一校验网关密钥', async (t) => {
   assert.equal((await upstreamRejected.json()).error.message, '无效令牌');
 });
 
+test('委托 New API 鉴权时旧令牌可联网，网关独立工具仍单独鉴权', async (t) => {
+  const f = await fixture(t, { env: { NEW_API_AUTH: 'on', GATEWAY_API_KEYS: 'web-only', SEARCH_AUTO: 'intent' }, model(res, protocol, body) {
+    if (!protocol) return json(res, { native: true });
+    if (protocol === 'messages') return modelStream(res, protocol, answer(protocol, '测试原生流式消息'));
+    const result = body.messages.find(({ role }) => role === 'tool');
+    if (result) {
+      assert.equal(JSON.parse(result.content).provider, 'tavily');
+      return json(res, answer(protocol, '测试续答'));
+    }
+    const name = body.tools.find((tool) => tool.function?.name === 'web_search')?.function.name;
+    assert.equal(name, 'web_search');
+    return json(res, toolCalls(protocol, [[name, { query: '测试旧令牌搜索' }, 'old-key-search']]));
+  } });
+  const searchBody = input('chat', '请联网搜索发布公告');
+  const denied = await f.post(paths.chat, searchBody, { token: 'invalid' });
+  assert.equal(denied.status, 401);
+  assert.equal((await denied.json()).error.message, '无效令牌');
+  assert.equal(f.searchCalls.length, 0);
+
+  const response = await f.post(paths.chat, searchBody);
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).choices[0].message.content, '测试续答');
+  assert.equal(f.searchCalls.length, 1);
+  assert.deepEqual(f.upstreamPaths, [paths.chat, paths.chat, paths.chat]);
+  assert.ok(f.modelCalls.every(({ headers }) => headers.authorization === 'Bearer sk-alpha'));
+  assert.equal((await fetch(f.origin + '/v1/models', { headers: { Authorization: 'Bearer sk-beta' } })).status, 200);
+
+  const messages = await f.post(paths.messages, input('messages', '普通对话', { stream: true }), { anthropic: 'sk-beta', token: null });
+  assert.equal(messages.status, 200);
+  assert.match(messages.headers.get('content-type'), /text\/event-stream/);
+  assert.match(await messages.text(), /测试原生流式消息/);
+  assert.equal(f.modelCalls.at(-1).headers['x-api-key'], 'sk-beta');
+
+  assert.equal((await f.post('/v1/search', { query: '测试网关独立接口' })).status, 401);
+  const originalTool = await f.post('/v1/tools/search', { query: '测试 New API 原生接口' });
+  assert.deepEqual(await originalTool.json(), { native: true });
+  const directTool = await f.post('/v1/tools/search', { query: '测试网关原生兼容接口' }, { token: 'web-only' });
+  assert.equal((await directTool.json()).results[0].url, ARTICLE);
+  assert.equal(f.searchCalls.length, 2);
+});
+
+test('多个公开入口保留各自域名，可信前置代理才能传递 HTTPS 协议', async (t) => {
+  const received = [];
+  const upstream = await local(t, (req, res) => {
+    received.push(req.headers);
+    json(res, { success: true });
+  });
+  async function gateway(trusted) {
+    const settings = readSettings({ NEW_API_BASE_URL: upstream.href, NEW_API_WEB_PROXY: 'on', NEW_API_AUTH: 'on',
+      NEW_API_PUBLIC_URLS: 'https://one.example.org, https://two.example.org/,http://new-api:3000',
+      GATEWAY_TRUSTED_PROXIES: trusted, ACCESS_LOG: 'off' });
+    const server = createGateway(settings);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => { server.close(); server.closeAllConnections(); });
+    return `http://127.0.0.1:${server.address().port}/api/status`;
+  }
+  function browse(url, host) {
+    return new Promise((resolve, reject) => {
+      const req = get(url, { headers: {
+        Host: host, 'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'other.example.org',
+      } }, (res) => {
+        res.resume();
+        res.once('end', () => resolve(res.statusCode));
+        res.once('error', reject);
+      });
+      req.once('error', reject);
+    });
+  }
+
+  const proxy = await gateway('127.0.0.1');
+  for (const host of ['one.example.org', 'two.example.org']) {
+    assert.equal(await browse(proxy, host), 200);
+    assert.equal(received.at(-1).host, host);
+    assert.equal(received.at(-1)['x-forwarded-host'], host);
+    assert.equal(received.at(-1)['x-forwarded-proto'], 'https');
+  }
+  assert.equal(await browse(proxy, 'other.example.org'), 400);
+
+  const direct = await gateway('none');
+  assert.equal(await browse(direct, 'one.example.org'), 400);
+  assert.equal(await browse(direct, 'new-api:3000'), 200);
+  assert.equal(received.at(-1).host, 'new-api:3000');
+  assert.equal(received.at(-1)['x-forwarded-proto'], 'http');
+  assert.equal(received.length, 3);
+});
+
 test('同域名代理 New API 页面、资源和会话，模型和网关后台使用各自鉴权', async (t) => {
   const publicOrigin = 'https://gateway.example.org';
   const recorded = [];

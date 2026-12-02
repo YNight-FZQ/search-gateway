@@ -2,9 +2,19 @@
 
 网关部署在 New API 前面，为模型对话提供联网搜索和网页正文抓取，也支持直接调用 HTTP（超文本传输协议）接口和启用 MCP（模型上下文协议）入口。可配置 12 个搜索渠道，每个渠道都支持多枚密钥。可启用独立鉴权的后台管理渠道和客户端密钥。 [设计说明](./DESIGN.md)
 
-下载 ZIP 后，在解压目录中按使用说明配置同机部署和客户端接入。[GitHub 版本下载](https://github.com/YNight-FZQ/search-gateway/releases/latest) · [使用说明](./使用说明.md)
+生产部署可以直接拉取 GitHub 构建的镜像。需要从源码运行时，可在版本发布页下载源码 ZIP，再按使用说明配置。 [容器镜像](https://github.com/YNight-FZQ/search-gateway/pkgs/container/search-gateway) · [GitHub 版本下载](https://github.com/YNight-FZQ/search-gateway/releases/latest) · [使用说明](./使用说明.md)
 
 ## 同机部署
+
+发布镜像适用于 Linux 的 AMD64 和 ARM64 架构。在已有的 Docker Compose 或 1Panel 编排中，网关服务可使用以下镜像引用：
+
+```yaml
+image: ghcr.io/ynight-fzq/search-gateway:latest
+```
+
+`latest` 跟随正式版本，指定 `:0.2.0` 可固定到对应版本。使用 WUD（容器更新监控器）跟随 `latest` 时，为网关容器加上 `wud.watch=true` 和 `wud.watch.digest=true`。自动更新由 WUD 中已配置的 Docker 触发器执行。 [WUD 更新触发器](https://github.com/getwud/wud/blob/9.8.0/website/docs/configuration/triggers/README.md)
+
+从源码部署的步骤如下。
 
 1. 进入本目录，复制 `.env.example` 为 `.env`。填入网关容器可以访问的 New API 内网地址。可以在 `.env` 里填 `GATEWAY_API_KEYS` 和搜索渠道，也可以通过管理员密钥开启管理后台来添加。 [搜索渠道和密钥配置](#搜索渠道与多密钥) · [管理后台](#管理后台)
 2. 启动网关。默认监听宿主机 `127.0.0.1:8080`，对外可沿用已有 HTTPS 反向代理。
@@ -58,11 +68,13 @@ node --experimental-sqlite --env-file=.env src/main.js
 | 环境变量 | 默认值与行为 |
 | --- | --- |
 | `NEW_API_BASE_URL` | 必填。填写可达的 New API 基础地址，末尾 `/v1` 可省略。 |
+| `NEW_API_AUTH` | 默认 `off`。可信的 New API 可以通过 `on` 校验原生 API 请求中的原有令牌，适合保留客户端配置的迁移。 |
 | `NEW_API_WEB_PROXY` | 默认 `off`。设置 `on` 后，网关同域名提供 New API 页面、静态资源和后台接口。 |
 | `NEW_API_PUBLIC_URL` | 同域名模式使用的公开源地址，例如 `https://gateway.example.org`。填写协议、域名和可选端口。 |
+| `NEW_API_PUBLIC_URLS` | 多入口模式，填写逗号分隔的允许来源。网关按请求的主机名和可信代理传入的协议选择入口。 |
 | `NEW_API_PUBLIC_MJ_IMAGES` | 默认 `off`。需要兼容 New API 原生公开图片链接时设为 `on`，同域代理会将 Midjourney 图片读取交给 New API。 |
 | `GATEWAY_TRUSTED_PROXIES` | 前置代理实际连接网关的 IP 或 CIDR，逗号分隔。留空或填 `none` 时按 TCP 直连地址转发客户端 IP。 |
-| `GATEWAY_API_KEYS` | 环境变量配置模式下必填。填写允许访问网关的完整密钥，多个用英文逗号分隔，例如 `sk-user-a,sk-user-b`。后台启用时可从空列表开始添加。 |
+| `GATEWAY_API_KEYS` | 本地鉴权且没有管理后台时必填。填写允许访问网关的完整密钥，多个用英文逗号分隔，例如 `sk-user-a,sk-user-b`。后台启用时可从空列表开始添加。 |
 | `GATEWAY_ADMIN_KEY` | 可选。填写独立的管理员密钥以启用 `/gateway-admin`，可用 `openssl rand -hex 32` 生成。 |
 | `GATEWAY_DATA_DIR` | 持久化配置目录。Node.js 直接运行时默认 `.gateway-data`，Compose 使用 `/app/data` 上的 `gateway-data` 数据卷。 |
 | `MCP_ENABLED` | 默认 `off`。设置 `on` 后开放 `/v1/mcp`。 |
@@ -81,7 +93,7 @@ node --experimental-sqlite --env-file=.env src/main.js
 | `MAX_BODY_MB` | 默认 32 MiB（二进制兆字节），限制网关解析的请求体大小。 |
 | `ACCESS_LOG`、`LOG_LEVEL`、`LOG_CLIENT_IP` | 默认开启请求日志，级别为 `info`，客户端 IP 默认留空。 [请求日志](#请求日志) |
 
-网关按环境变量或管理后台维护的密钥列表在本地校验请求。使用完整密钥，保留实际的 `sk-` 前缀。常规模型请求、独立工具与 MCP 调用及 WebSocket 握手都需要匹配，缺少或未配置在列表中的密钥返回 `401`。`GET /healthz` 和来源获准的浏览器跨域预检可直接访问。
+默认鉴权用环境变量或管理后台维护的密钥列表校验模型、独立工具、MCP 调用和 WebSocket 握手。使用完整密钥，保留实际的 `sk-` 前缀。`NEW_API_AUTH=on` 将原生 New API 请求的校验交给可信后端，网关专属接口继续使用网关密钥。`GET /healthz` 和来源获准的浏览器跨域预检可直接访问。 [鉴权与路径](./同域名路由说明.md)
 
 同时使用模型和网页工具时，把用户已有的 New API 令牌写入列表。模型请求转发原密钥，由 New API 校验和计量。仅调用独立搜索或抓取时，可以配置单独的网关密钥，运行工具无需调用 New API 的模型列表接口。搜索和提取消耗渠道额度，缓存、独立接口限流和 Codex 出处编号按网关密钥隔离。
 

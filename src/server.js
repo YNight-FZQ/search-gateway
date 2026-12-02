@@ -29,6 +29,7 @@ const MODEL_ENDPOINTS = new Map([
 ]);
 const ROOT_ALIASES = new Set(['/chat/completions', '/responses', '/responses/compact', '/messages', '/messages/count_tokens', '/models', '/search', '/fetch', '/tools/search', '/tools/fetch', '/alpha/search', '/mcp']);
 const KNOWN_PROXY_PATHS = new Set(['/v1/models', '/v1/responses/compact', '/v1/messages/count_tokens']);
+const NEW_API_TOOL_PATHS = new Set(['/v1/alpha/search', '/v1/tools/search', '/v1/tools/fetch']);
 const ADMIN_LOG_PATHS = new Set(['/gateway-admin', '/gateway-admin/api/config', '/gateway-admin/api/runtime',
   '/gateway-admin/api/quotas', '/gateway-admin/api/test']);
 const HOP_HEADERS = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
@@ -112,7 +113,7 @@ function proxy(req, res, url, signal, timeout, { replacement, decoded = false, w
   delete forwarded['sec-websocket-protocol'];
   const options = { method: req.method, headers: forwarded, signal };
   if (web) {
-    setNewApiWebHeaders(forwarded, req, web.newApiPublicUrl);
+    setNewApiWebHeaders(forwarded, req, web);
     if (url.protocol === 'https:') {
       const host = url.hostname.replace(/^\[|\]$/g, '');
       options.servername = isIP(host) ? '' : host;
@@ -225,6 +226,13 @@ function incomingToken(req, url, upgrade) {
   }
   if (!token || token === 'midjourney-proxy') token = authorizationKey(headers['mj-api-secret']);
   return token;
+}
+
+function newApiOwner(token) {
+  if (typeof token !== 'string') return '';
+  // New API 校验的是去掉 sk- 前缀与选渠道后缀的令牌。用同一规则统计联网用量。
+  const [base] = token.replace(/^sk-/, '').split('-', 1);
+  return base ? tokenOwner('sk-' + base) : '';
 }
 
 function retryAsStream(status, payload) {
@@ -554,10 +562,15 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
         return await forward(url);
       }
       protocol = modelProtocol;
-      const owner = authorizedOwner(req, requestUrl);
-      if (!owner) throw new GatewayError(401, AUTH_ERROR, undefined, 'gateway_auth_required');
-      authorization = 'accepted';
-      if (req.method !== 'POST' || (!protocol && !direct)) {
+      const token = incomingToken(req, requestUrl);
+      const configuredOwner = tokenOwner(token);
+      const allowed = routing.allowedOwners.has(configuredOwner);
+      // 原生工具接口对未注册到网关的令牌保留 New API 的原有处理链路。
+      const delegated = settings.newApiAuth && (!direct || (!allowed && NEW_API_TOOL_PATHS.has(path)));
+      if (!delegated && !allowed) throw new GatewayError(401, AUTH_ERROR, undefined, 'gateway_auth_required');
+      authorization = delegated ? 'new_api' : 'accepted';
+      const owner = delegated ? newApiOwner(token) : configuredOwner;
+      if (req.method !== 'POST' || (!protocol && !direct) || (delegated && (direct || !owner))) {
         return await forward(url);
       }
       const raw = await readBody(req, settings.bodyLimit);
@@ -647,12 +660,12 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
         report(null, { error_code: 'upgrade_not_allowed' });
         return socket.destroy();
       }
-      if (!authorizedOwner(req, url, true)) {
+      if (!settings.newApiAuth && !authorizedOwner(req, url, true)) {
         authorization = 'rejected';
         report(401, { error_code: 'gateway_auth_required' });
         return socket.end(`HTTP/1.1 401 Unauthorized\r\n${REQUEST_ID_HEADER}: ${requestId}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
       }
-      authorization = 'accepted';
+      authorization = settings.newApiAuth ? 'new_api' : 'accepted';
       return relayUpgrade(req, socket, head, upstreamUrl(settings.newApi, url.pathname, url.search),
         settings.upstreamTimeout, { clientIp, requestId, report });
     } catch (error) {

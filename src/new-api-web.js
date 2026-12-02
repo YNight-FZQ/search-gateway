@@ -1,3 +1,4 @@
+import { isTrustedProxy } from './client-ip.js';
 import { GatewayError } from './settings.js';
 
 const PAGES = new Set([
@@ -44,13 +45,21 @@ export function isNewApiWebRequest(req, url, settings) {
     path.startsWith('/models/') || path.startsWith('/assets/') || path.startsWith('/static/');
 }
 
-export function setNewApiWebHeaders(headers, req, publicUrl) {
+export function setNewApiWebHeaders(headers, req, { newApiPublicUrl, newApiPublicOrigins, trustedProxies }) {
   const host = req.headers.host ?? '';
-  const scheme = req.socket.encrypted ? 'https:' : 'http:';
-  const requestOrigin = URL.canParse(`${scheme}//${host}`) ? new URL(`${scheme}//${host}`) : null;
-  const origin = publicUrl ?? requestOrigin;
+  let scheme = req.socket.encrypted ? 'https' : 'http';
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  if (newApiPublicOrigins.size && ['http', 'https'].includes(forwardedProto) && isTrustedProxy(req, trustedProxies)) {
+    scheme = forwardedProto;
+  }
+  const address = `${scheme}://${host}`;
+  const requestOrigin = URL.canParse(address) ? new URL(address) : null;
+  const origin = newApiPublicOrigins.size ? requestOrigin : newApiPublicUrl ?? requestOrigin;
   if (!origin || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash) {
     throw new GatewayError(400, '网页请求缺少有效的 Host 请求头');
+  }
+  if (newApiPublicOrigins.size && !newApiPublicOrigins.has(origin.origin)) {
+    throw new GatewayError(400, '网页访问地址未加入 NEW_API_PUBLIC_URLS', undefined, 'new_api_origin_not_allowed');
   }
   // 以公开入口为准，避免客户端传入的转发主机与协议改变网页入口。
   headers.host = origin.host;
