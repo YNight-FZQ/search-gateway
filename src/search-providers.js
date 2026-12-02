@@ -1,3 +1,5 @@
+import { parallelPublicSearch } from './parallel-public.js';
+
 const MAX_EXA_SNIPPET = 1400;
 
 function bearer(key) {
@@ -79,6 +81,7 @@ export const searchAdapters = {
   },
 
   async parallel(get, key, { query, limit }) {
+    if (!key) return parallelPublicSearch(get, query);
     const response = await get('https://api.parallel.ai/v1/search', jsonPost({ 'x-api-key': key }, {
       search_queries: [query], mode: 'fast', advanced_settings: { max_results: limit },
     }));

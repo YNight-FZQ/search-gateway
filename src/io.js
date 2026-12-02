@@ -38,7 +38,34 @@ export async function* responseParts(response, limit, signal) {
 }
 
 export async function responseText(response, limit, signal) {
-  const parts = [];
-  for await (const part of responseParts(response, limit, signal)) parts.push(part);
-  return parts.join('');
+  return collectText(responseParts(response, limit, signal));
+}
+
+export async function collectText(parts) {
+  const chunks = [];
+  for await (const part of parts) chunks.push(part);
+  return chunks.join('');
+}
+
+export async function* sseMessages(parts) {
+  let buffer = '';
+  let lines = [];
+  const message = () => {
+    const data = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).replace(/^ /, '')).join('\n');
+    const event = lines.find((line) => line.startsWith('event:'))?.slice(6).trim();
+    lines = [];
+    return { data, event };
+  };
+  for await (const part of parts) {
+    buffer += part;
+    let end;
+    while ((end = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, end).replace(/\r$/, '');
+      buffer = buffer.slice(end + 1);
+      if (line) lines.push(line);
+      else yield message();
+    }
+  }
+  if (buffer) lines.push(buffer);
+  if (lines.length) yield message();
 }

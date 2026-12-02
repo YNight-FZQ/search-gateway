@@ -12,7 +12,7 @@
 image: ghcr.io/ynight-fzq/search-gateway:latest
 ```
 
-`latest` 跟随正式版本，指定 `:0.2.2` 可固定到对应版本。使用 WUD（容器更新监控器）跟随 `latest` 时，为网关容器加上 `wud.watch=true` 和 `wud.watch.digest=true`。自动更新由 WUD 中已配置的 Docker 触发器执行。 [WUD 更新触发器](https://github.com/getwud/wud/blob/9.8.0/website/docs/configuration/triggers/README.md)
+`latest` 跟随正式版本，指定 `:0.2.3` 可固定到对应版本。使用 WUD（容器更新监控器）跟随 `latest` 时，为网关容器加上 `wud.watch=true` 和 `wud.watch.digest=true`。自动更新由 WUD 中已配置的 Docker 触发器执行。 [WUD 更新触发器](https://github.com/getwud/wud/blob/9.8.0/website/docs/configuration/triggers/README.md)
 
 从源码部署的步骤如下。
 
@@ -129,6 +129,8 @@ docker compose logs --since=30m --no-log-prefix search-gateway \
 
 搜索渠道页可启停和排序 12 个渠道，管理每个渠道的多枚密钥，并单独测试已保存的密钥。网关密钥页可新增、替换、停用和删除客户端密钥，也可分配查看上游额度的权限。客户端密钥用于模型调用时，要与实际 New API 令牌匹配。
 
+添加渠道密钥时可点击「获取 API 密钥」打开服务商控制台。测试详情展示实际发送的请求、上游状态码、响应头和正文预览，并遮盖密钥及会话凭证。「渠道额度」可以按渠道筛选，查看每枚密钥的可读额度、适用范围和采集时间。账户或订阅额度可能由多枚密钥共享。
+
 打开某个搜索渠道或「网关密钥」，点击「批量导入」后每行粘贴一枚密钥。粘贴逗号分隔的列表时，勾选「同时按中文或英文逗号分隔」。点击「应用到草稿」，再点「保存配置」使密钥生效。导入会跳过重复密钥，新增网关密钥的额度查看权限可单独开启。
 
 「搜索渠道」的「表格导入」支持同时为多个提供商添加密钥。可下载 Excel 或 CSV 模板，也可粘贴提供商、密钥、备注三列，或上传 CSV、TSV 和 Excel（`.xlsx` 或 `.xls`）文件。Excel 模板可在「填写密钥」工作表下拉选择提供商，并在「渠道示例」工作表查看密钥示例。备注可选，Excel 导入读取第一张工作表。应用到草稿后，通过「保存配置」确认导入。 [表格示例](./使用说明.md#用管理后台维护密钥)
@@ -206,7 +208,7 @@ BRAVE_SEARCH_API_KEYS=你的另一组密钥一,你的另一组密钥二
 | `searxng` | `SEARXNG_TOKENS`，按实例需要配置 | 填 `SEARXNG_URL` 并启用 JSON 输出。[SearXNG](https://docs.searxng.org/dev/search_api.html) |
 | `firecrawl` | `FIRECRAWL_API_KEYS` | [Firecrawl Search](https://docs.firecrawl.dev/api-reference/endpoint/search) |
 | `linkup` | `LINKUP_API_KEYS` | [Linkup Search](https://docs.linkup.so/pages/documentation/endpoints/search/reference) |
-| `parallel` | `PARALLEL_API_KEYS` | 使用带密钥的 REST 搜索接口。[Parallel Search](https://docs.parallel.ai/search/search-quickstart) |
+| `parallel` | `PARALLEL_API_KEYS` | 已启用密钥时使用 REST 接口。可在后台打开免密钥搜索，或用 `PARALLEL_PUBLIC=on` 启用官方匿名入口。 [Parallel Search](https://docs.parallel.ai/search/search-quickstart) · [Parallel 免密钥搜索](https://parallel.ai/mcp) |
 | `serpsearch` | `SERPSEARCH_API_KEYS` | [SerpSearch](https://serpsearch.com/docs) |
 | `keenable` | `KEENABLE_API_KEYS` | 没有密钥时，可用 `KEENABLE_PUBLIC=on` 开启公开 HTTP 搜索。[Keenable Search](https://docs.keenable.ai/api-reference/search) |
 | `outcrawl` | `OUTCRAWL_API_KEYS` | [Outcrawl 搜索文档](https://outcrawl.ai/docs/search/overview) |
@@ -257,7 +259,7 @@ curl -fsS http://127.0.0.1:8080/v1/fetch \
 
 站点工具由网关直接访问公开网址，只在起始网址的同源范围内发现和访问页面，遵守 `robots.txt`。`max_pages` 的上限和默认值均取 `MAX_SEARCH_CALLS`，`max_depth` 默认 2，范围为 0 至 5。地图最多读取 4 份 XML 地图文件，支持索引和 gzip 压缩文件。每次站点操作共用一个 `FETCH_TIMEOUT_MS` 时限，已取得的部分结果会随 `truncated` 状态返回。 [站点抓取规则](https://www.rfc-editor.org/rfc/rfc9309.html)
 
-用量按网关密钥统计，从进程启动时累计。`web_fetch` 按网页读取次数计数，`upstream_requests` 记录发给渠道的实际请求，包含换密钥和渠道回退产生的尝试。通过 `MCP_USAGE_ADMIN_KEYS` 或后台网关密钥页可授权查看上游额度。Tavily、Firecrawl 和 Outcrawl 的额度来自接口，Brave、SerpSearch 的额度来自最近一条响应。`quota: null` 表示当前没有可读额度。账户或订阅级额度按服务商的范围展示，同一订阅的多枚密钥可能共享数值。Outcrawl 显示已记账积分余额，免费月度额度以服务的账单页为准。 [Tavily](https://docs.tavily.com/documentation/api-reference/endpoint/usage) · [Firecrawl](https://docs.firecrawl.dev/api-reference/endpoint/credit-usage) · [Outcrawl](https://outcrawl.ai/docs/billing/credits) · [Brave](https://api-dashboard.search.brave.com/documentation/guides/rate-limiting) · [SerpSearch](https://serpsearch.com/docs#response-headers)
+用量按网关密钥统计，从进程启动时累计。`web_fetch` 按网页读取次数计数，`upstream_requests` 记录发给渠道的实际请求，包含换密钥和渠道回退产生的尝试。通过 `MCP_USAGE_ADMIN_KEYS` 或后台网关密钥页可授权查看上游额度。Tavily、Firecrawl 和 Outcrawl 的额度来自接口，Keenable 和 TinyFish 分别显示组织可用余额和钱包余额。Brave、SerpSearch 的额度来自最近带额度信息的响应。`quota: null` 表示当前没有可读额度。同一账户或订阅的多枚密钥可能共享额度。Outcrawl 显示已记账积分余额，免费月度额度以服务的账单页为准。 [Tavily](https://docs.tavily.com/documentation/api-reference/endpoint/usage) · [Firecrawl](https://docs.firecrawl.dev/api-reference/endpoint/credit-usage) · [Outcrawl](https://outcrawl.ai/docs/billing/credits) · [Keenable](https://docs.keenable.ai/api-reference/billing) · [TinyFish](https://docs.tinyfish.ai/wallet) · [Brave](https://api-dashboard.search.brave.com/documentation/guides/rate-limiting) · [SerpSearch](https://serpsearch.com/docs#response-headers)
 
 ## 九个客户端
 

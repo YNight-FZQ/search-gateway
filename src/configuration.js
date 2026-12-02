@@ -5,7 +5,7 @@ import * as z from 'zod/v4';
 import { GatewayError, parseHttpAddress } from './settings.js';
 
 export const URL_CHANNELS = new Set(['searxng', 'custom']);
-const KEYLESS_CHANNELS = new Set(['searxng', 'custom', 'keenable']);
+const KEYLESS_CHANNELS = new Set(['searxng', 'custom', 'keenable', 'parallel']);
 export const tokenOwner = (token) => token ? createHash('sha256').update(token).digest('hex') : '';
 export const KEY_FORMAT = /^[!-~]+$/;
 export const MAX_KEY_LENGTH = 4096;
@@ -27,7 +27,7 @@ function initialConfiguration(settings) {
     channels: order.map((id) => {
       const source = settings.searchProviders[id];
       return { id, enabled: configured.includes(id), baseUrl: source.baseUrl?.href ?? '',
-        keyless: id === 'keenable' ? settings.keenablePublic : URL_CHANNELS.has(id) && !source.keys.some(Boolean),
+        keyless: settings.publicSearchProviders?.[id] ?? (URL_CHANNELS.has(id) && !source.keys.some(Boolean)),
         keys: source.keys.filter(Boolean).map((secret, index) => ({ id: randomUUID(), label: '密钥 ' + (index + 1), enabled: true, secret })) };
     }),
     gatewayKeys: settings.gatewayApiKeys.map((secret, index) => ({ id: randomUUID(), label: '客户端密钥 ' + (index + 1),

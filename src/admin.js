@@ -94,7 +94,13 @@ export function createAdminHandler({ adminKey, store, searchBackend, usage, appl
       const current = store.read();
       const { channels } = await usage.read('', true, signal);
       if (store.read().revision !== current.revision) throw new GatewayError(409, '配置已更新，请重新加载');
-      return sendJson(res, 200, { revision: current.revision, channels });
+      const saved = new Map(current.data.channels.map((channel) => [channel.id, channel]));
+      const sources = Object.fromEntries([...saved.keys()].map((provider) => [provider, usage.quotaSource(provider)]));
+      const active = channels.map((channel) => {
+        const keys = saved.get(channel.provider)?.keys.filter((entry) => entry.enabled) ?? [];
+        return { ...channel, quotas: channel.quotas.map((item) => ({ ...item, keyId: keys[item.key_slot - 1]?.id ?? null })) };
+      });
+      return sendJson(res, 200, { revision: current.revision, readAt: new Date().toISOString(), sources, channels: active });
     }
     if (req.method === 'POST' && route === '/api/test') {
       const body = await json(req, 4096);
@@ -104,13 +110,8 @@ export function createAdminHandler({ adminKey, store, searchBackend, usage, appl
       if (!entry && (body?.keyId != null || !channel.keyless)) throw new GatewayError(400, '请选择已保存的密钥');
       if (URL_CHANNELS.has(channel.id) && !channel.baseUrl) throw new GatewayError(400, '请先保存该渠道的接口地址');
       const started = Date.now();
-      try {
-        const results = await searchBackend.testKey(channel.id, { baseUrl: channel.baseUrl }, entry?.secret ?? null, signal);
-        return sendJson(res, 200, { ok: true, results, elapsedMs: Date.now() - started });
-      } catch (error) {
-        signal.throwIfAborted();
-        return sendJson(res, 200, { ok: false, status: error.status ?? 502, message: error.message, elapsedMs: Date.now() - started });
-      }
+      const result = await searchBackend.testKey(channel.id, { baseUrl: channel.baseUrl }, entry?.secret ?? null, signal);
+      return sendJson(res, 200, { ...result, elapsedMs: Date.now() - started });
     }
     throw new GatewayError(404, '管理接口不存在');
   };

@@ -1,6 +1,7 @@
-import { abortable, responseText } from './io.js';
+import { abortable, collectText, responseParts } from './io.js';
 import { errorFields } from './logger.js';
 import { domainList, matchesDomain, publicTarget } from './pages.js';
+import { createSearchTrace } from './search-diagnostics.js';
 import { extractAdapters, searchAdapters } from './search-providers.js';
 import { GatewayError } from './settings.js';
 
@@ -10,6 +11,8 @@ const MAX_SNIPPET_LENGTH = 1400;
 const CACHE_LIMIT = 512;
 const BAD_KEY_COOLDOWN = 60 * 60_000;
 const NO_CREDIT_COOLDOWN = 12 * 60 * 60_000;
+const MAX_SEARCH_BODY = 2 * 1024 * 1024;
+const readJson = async (_response, parts) => JSON.parse(await collectText(parts));
 
 function hitDate(item) {
   const date = [item.published_date, item.publishedDate, item.published_at, item.page_age, item.date]
@@ -74,19 +77,27 @@ export function createSearchService(settings, fetchRequest = fetch, usage) {
   }
   configure(settings);
 
-  async function get(name, url, init, signal, owner, key) {
+  async function get(name, url, init, signal, owner, key, decode = readJson, trace) {
+    signal.throwIfAborted();
+    const exchange = trace?.start(url, init);
     const response = await abortable(() => {
       usage?.attempt(owner, name);
       return fetchRequest(url, { ...init, signal, redirect: 'error' });
     }, signal);
+    exchange?.receive(response);
     usage?.capture(name, key, response.headers);
-    if (response.ok) return JSON.parse(await responseText(response, 2 * 1024 * 1024, signal));
+    const read = (limit) => {
+      const parts = responseParts(response, limit, signal);
+      return exchange ? exchange.capture(parts) : parts;
+    };
+    if (response.ok) return decode(response, read(MAX_SEARCH_BODY));
     let status = response.status;
-    if (name === 'brave' && (status === 422 || status === 429)) {
-      const body = await responseText(response, 32 * 1024, signal).catch(() => '');
+    const braveError = name === 'brave' && (status === 422 || status === 429);
+    if (braveError || exchange) {
+      const body = await collectText(read(exchange ? MAX_SEARCH_BODY : 32 * 1024)).catch(() => '');
       signal.throwIfAborted();
-      if (status === 422 && /\bSUBSCRIPTION_TOKEN_INVALID\b/i.test(body)) status = 401;
-      if (status === 429 && /\bQUOTA_LIMITED\b/i.test(body)) status = 402;
+      if (braveError && status === 422 && /\bSUBSCRIPTION_TOKEN_INVALID\b/i.test(body)) status = 401;
+      if (braveError && status === 429 && /\bQUOTA_LIMITED\b/i.test(body)) status = 402;
     } else {
       response.body?.cancel().catch(() => {});
     }
@@ -116,7 +127,7 @@ export function createSearchService(settings, fetchRequest = fetch, usage) {
       }
       attempts++;
       try {
-        const value = await attempt((url, init) => get(name, url, init, deadline, owner, entry.key), entry.key);
+        const value = await attempt((url, init, decode) => get(name, url, init, deadline, owner, entry.key, decode), entry.key);
         const empty = Array.isArray(value) ? !value.length : operation === 'extract' &&
           !(typeof value?.content === 'string' && value.content.trim());
         entry.lastStatus = empty ? '空结果' : '成功';
@@ -229,14 +240,17 @@ export function createSearchService(settings, fetchRequest = fetch, usage) {
   async function testKey(name, provider, key, signal) {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(settings.searchTimeout)]);
     const parameters = { query: 'IANA example domains', limit: 1, topic: 'general', allow: [], block: [] };
+    const trace = createSearchTrace(key);
     try {
-      const data = await searchAdapters[name]((url, init) => get(name, url, init, deadline, '', key), key, parameters, provider);
+      const data = await searchAdapters[name]((url, init, decode) =>
+        get(name, url, init, deadline, '', key, decode, trace), key, parameters, provider);
       if (!Array.isArray(data)) throw new GatewayError(502, '渠道返回的数据格式不符合预期');
-      return normalizeHits(data, parameters).length;
+      return { ok: true, results: normalizeHits(data, parameters).length, exchanges: trace.exchanges };
     } catch (error) {
       signal.throwIfAborted();
-      if (deadline.aborted) throw new GatewayError(504, '渠道测试超时');
-      throw error instanceof GatewayError ? error : new GatewayError(502, '无法连接渠道或读取响应');
+      const reason = deadline.aborted ? new GatewayError(504, '渠道测试超时')
+        : error instanceof GatewayError ? error : new GatewayError(502, '无法连接渠道或读取响应');
+      return { ok: false, status: reason.status, message: reason.message, exchanges: trace.exchanges };
     }
   }
 

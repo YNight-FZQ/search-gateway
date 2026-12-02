@@ -24,7 +24,7 @@ function dataFile() {
   return { directory, file: join(directory, 'gateway.sqlite') };
 }
 
-async function start(t, file, values = {}, model) {
+async function start(t, file, values = {}, model, providerReply) {
   const settings = readSettings({ NEW_API_BASE_URL: 'http://127.0.0.1:1', ACCESS_LOG: 'off', MCP_ENABLED: 'on',
     GATEWAY_ADMIN_KEY: ADMIN, GATEWAY_API_KEYS: CLIENT, MCP_USAGE_ADMIN_KEYS: CLIENT,
     SEARCH_ORDER: 'tavily,brave', TAVILY_API_KEYS: `${TAVILY_BAD},${TAVILY_OK}`, ...values,
@@ -36,6 +36,8 @@ async function start(t, file, values = {}, model) {
     if (model && url.origin === settings.newApi.origin) return model(JSON.parse(init.body));
     const headers = new Headers(init.headers);
     calls.push({ url, authorization: headers.get('authorization'), brave: headers.get('x-subscription-token') });
+    const mocked = providerReply?.(url, init, headers);
+    if (mocked) return mocked;
     if (url.hostname === 'api.search.brave.com') return Response.json({ web: { results: [HIT] } }, { headers: {
       'X-RateLimit-Limit': '5, 100', 'X-RateLimit-Remaining': '4, 83', 'X-RateLimit-Reset': '1, 1000',
     } });
@@ -159,6 +161,130 @@ test('后台会话支持读取和复制渠道密钥，退出后立即失效', as
   assert.equal((await f.search(token)).status, 401);
   assert.equal((await f.admin({ method: 'DELETE', token }, sessionRoute)).status, 200);
   assert.equal((await f.admin({ token })).status, 401);
+});
+
+test('渠道测试详情保留成功和失败的实际请求响应，并遮盖凭证', async (t) => {
+  const { directory, file } = dataFile();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = await start(t, file, {}, null, (_url, _init, headers) => {
+    if (headers.get('authorization') === 'Bearer ' + TAVILY_BAD) {
+      return new Response('渠道错误 Bearer ' + TAVILY_BAD + ' ' + 'x'.repeat(40 * 1024), { status: 429 });
+    }
+    return Response.json({ results: [HIT], echo: TAVILY_OK, access_token: 'fixture-private-response-token' },
+      { headers: { 'X-Request-ID': 'fixture-search-request', 'Set-Cookie': 'session=fixture-response-cookie' } });
+  });
+  const config = await (await f.admin()).json();
+  const channel = config.channels.find(({ id }) => id === 'tavily');
+  const check = (keyId, options = {}) => f.admin({ method: 'POST', body: { channel: channel.id, keyId }, ...options }, '/api/test');
+  assert.equal((await check(channel.keys[1].id, { token: CLIENT })).status, 401);
+  const successResponse = await check(channel.keys[1].id);
+  const raw = await successResponse.text();
+  for (const secret of [TAVILY_OK, 'fixture-private-response-token', 'fixture-response-cookie']) assert.ok(!raw.includes(secret));
+  const success = JSON.parse(raw);
+  assert.equal(success.ok, true);
+  assert.equal(success.results, 1);
+  const [{ request, response }] = success.exchanges;
+  assert.equal(request.method, 'POST');
+  assert.equal(request.url, 'https://api.tavily.com/search');
+  assert.equal(request.headers.authorization, '[已遮盖]');
+  assert.equal(JSON.parse(request.body).query, 'IANA example domains');
+  assert.equal(response.status, 200);
+  assert.equal(response.headers['x-request-id'], 'fixture-search-request');
+  assert.equal(response.headers['set-cookie'], '[已遮盖]');
+  assert.deepEqual(JSON.parse(response.body).results, [HIT]);
+
+  const failure = await (await check(channel.keys[0].id)).json();
+  assert.equal(failure.ok, false);
+  assert.equal(failure.exchanges[0].response.status, 429);
+  assert.match(failure.exchanges[0].response.body, /^渠道错误 Bearer/);
+  assert.ok(failure.exchanges[0].response.truncated);
+  assert.ok(!JSON.stringify(failure).includes(TAVILY_BAD));
+});
+
+test('后台额度按密钥 ID 返回，余额接口使用对应的搜索密钥', async (t) => {
+  const { directory, file } = dataFile();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const keen = 'fixture-keenable-balance';
+  const tiny = 'fixture-tinyfish-balance';
+  const f = await start(t, file, { SEARCH_ORDER: 'tavily,keenable,tinyfish', KEENABLE_PUBLIC: 'on',
+    KEENABLE_API_KEYS: keen, TINYFISH_API_KEYS: tiny }, null, (url, init, headers) => {
+    if (url.hostname === 'api.keenable.ai' && url.pathname === '/v1/billing') {
+      assert.equal(init.method ?? 'GET', 'GET');
+      assert.equal(headers.get('x-api-key'), keen);
+      return Response.json({ account: { balance: { available: { amount_decimal: '2.0005', currency: 'usd' } } } });
+    }
+    if (url.hostname === 'agent.tinyfish.ai' && url.pathname === '/v1/wallet') {
+      assert.equal(headers.get('x-api-key'), tiny);
+      return Response.json({ available_balance: '-0.50', currency: 'USD' });
+    }
+  });
+  const config = await (await f.admin()).json();
+  const tavily = config.channels.find(({ id }) => id === 'tavily');
+  tavily.keys[0].enabled = false;
+  const saved = await f.admin({ method: 'PUT', body: config });
+  assert.equal(saved.status, 200);
+  const response = await f.admin({}, '/api/quotas');
+  const json = await response.json();
+  assert.equal(json.sources.keenable, 'endpoint');
+  assert.equal(json.sources.tinyfish, 'endpoint');
+  assert.equal(json.sources.brave, 'headers');
+  assert.equal(json.sources.parallel, null);
+  assert.ok(Number.isFinite(Date.parse(json.readAt)));
+  const byProvider = new Map(json.channels.map(({ provider, quotas }) => [provider, quotas]));
+  assert.deepEqual(byProvider.get('tavily').map(({ keyId }) => keyId), [tavily.keys[1].id]);
+  assert.deepEqual(byProvider.get('keenable')[0].quota.windows, [{ scope: 'organization', unit: 'usd', balance: 2.0005 }]);
+  assert.deepEqual(byProvider.get('tinyfish')[0].quota.windows, [{ scope: 'wallet', unit: 'usd', balance: -0.5 }]);
+});
+
+test('Parallel 可在后台启用公开搜索并优先使用启用的 API 密钥', async (t) => {
+  const { directory, file } = dataFile();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const version = '2025-11-25';
+  const session = 'fixture-parallel-transport-session';
+  const steps = [];
+  const f = await start(t, file, { SEARCH_ORDER: 'parallel', TAVILY_API_KEYS: '' }, null, (url, init, headers) => {
+    if (url.hostname === 'api.parallel.ai') {
+      assert.equal(url.pathname, '/v1/search');
+      assert.equal(headers.get('x-api-key'), 'fixture-parallel-key');
+      steps.push('REST');
+      return Response.json({ results: [HIT] });
+    }
+    assert.equal(url.href, 'https://mcp.parallel.ai/mcp');
+    assert.equal(headers.get('authorization'), null);
+    assert.equal(headers.get('x-api-key'), null);
+    const rpc = init.method === 'DELETE' ? { method: 'DELETE' } : JSON.parse(init.body);
+    steps.push(rpc.method);
+    const stream = (result) => new Response('event: message\r\ndata: ' + JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }) + '\r\n\r\n',
+      { headers: { 'Content-Type': 'text/event-stream', 'Mcp-Session-Id': session } });
+    if (rpc.method === 'initialize') return stream({ protocolVersion: version });
+    assert.equal(headers.get('mcp-session-id'), session);
+    assert.equal(headers.get('mcp-protocol-version'), version);
+    if (rpc.method === 'notifications/initialized') return new Response(null, { status: 202 });
+    if (rpc.method === 'DELETE') return new Response(null, { status: 204 });
+    assert.equal(rpc.params.name, 'web_search');
+    assert.equal(rpc.params.arguments.search_queries.length, 1);
+    return stream({ structuredContent: { results: [HIT] } });
+  });
+  const draft = await (await f.admin()).json();
+  const parallel = draft.channels.find(({ id }) => id === 'parallel');
+  assert.equal(parallel.allowsKeyless, true);
+  parallel.keyless = true;
+  const enabled = await (await f.admin({ method: 'PUT', body: draft })).json();
+  assert.equal((await (await f.search(CLIENT)).json()).provider, 'parallel');
+  assert.deepEqual(steps, ['initialize', 'notifications/initialized', 'tools/call', 'DELETE']);
+  const raw = await (await f.admin({ method: 'POST', body: { channel: 'parallel' } }, '/api/test')).text();
+  assert.ok(!raw.includes(session));
+  assert.equal(JSON.parse(raw).exchanges[2].response.status, 200);
+
+  enabled.channels.find(({ id }) => id === 'parallel').keys.push({
+    label: 'Parallel 密钥', enabled: true, secret: 'fixture-parallel-key',
+  });
+  assert.equal((await f.admin({ method: 'PUT', body: enabled })).status, 200);
+  assert.equal((await (await f.search(CLIENT, '密钥查询')).json()).provider, 'parallel');
+  assert.equal(steps.at(-1), 'REST');
+  const seeded = readSettings({ NEW_API_BASE_URL: 'http://new-api:3000', GATEWAY_API_KEYS: CLIENT,
+    SEARCH_ORDER: 'parallel', PARALLEL_PUBLIC: 'on' });
+  assert.deepEqual(seeded.searchProviders.parallel.keys, [null]);
 });
 
 test('表格预览支持 CSV、粘贴和 Excel，保存后保留备注与密钥末四位', async (t) => {

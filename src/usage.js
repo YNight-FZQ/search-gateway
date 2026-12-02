@@ -9,6 +9,17 @@ function amount(value) {
   return Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+function decimal(value) {
+  const number = typeof value === 'string' && /^-?\d+(?:\.\d+)?$/.test(value) ? Number(value) : value;
+  return Number.isFinite(number) ? number : null;
+}
+
+function dollarBalance(scope, value, currency) {
+  const balance = decimal(value);
+  if (balance === null || typeof currency !== 'string' || currency.toLowerCase() !== 'usd') return [];
+  return [{ scope, unit: 'usd', balance }];
+}
+
 function credits(scope, used, limit) {
   used = amount(used);
   limit = amount(limit);
@@ -33,10 +44,22 @@ const quotaEndpoints = {
   outcrawl: {
     url: 'https://api.outcrawl.ai/v1/credits',
     read: (value) => {
-      const reported = value?.balance;
-      const balance = typeof reported === 'string' && /^-?\d+(?:\.\d+)?$/.test(reported) ? Number(reported) : reported;
-      return Number.isFinite(balance) ? [{ scope: 'account_recorded_credits', unit: 'credits', balance, remaining: Math.max(0, balance) }] : [];
+      const balance = decimal(value?.balance);
+      return balance === null ? [] : [{ scope: 'account_recorded_credits', unit: 'credits', balance, remaining: Math.max(0, balance) }];
     },
+  },
+  keenable: {
+    url: 'https://api.keenable.ai/v1/billing',
+    keyHeader: 'X-API-Key',
+    read: (value) => {
+      const available = value?.account?.balance?.available;
+      return dollarBalance('organization', available?.amount_decimal ?? available?.amount, available?.currency);
+    },
+  },
+  tinyfish: {
+    url: 'https://agent.tinyfish.ai/v1/wallet',
+    keyHeader: 'X-API-Key',
+    read: (value) => dollarBalance('wallet', value?.available_balance, value?.currency),
   },
 };
 
@@ -72,6 +95,8 @@ function serpSearchQuota(headers) {
 
 const quotaHeaders = { brave: braveQuota, serpsearch: serpSearchQuota };
 const quotaId = (provider, key) => provider + ':' + tokenOwner(key);
+const quotaSource = (provider) => Object.hasOwn(quotaEndpoints, provider) ? 'endpoint'
+  : Object.hasOwn(quotaHeaders, provider) ? 'headers' : null;
 
 function timingCounters() {
   return { attempts: 0, successes: 0, timeouts: 0, lastStatus: null, lastMs: null, lastSuccessAt: null };
@@ -101,7 +126,7 @@ export function createUsageService(settings, fetchRequest) {
     for (const id of observations.keys()) if (!registered.has(id)) observations.delete(id);
     const probeJobs = searchOrder.flatMap((provider) => {
       const adapter = quotaEndpoints[provider];
-      return adapter ? searchProviders[provider].keys.map((key) => ({ provider, key, adapter })) : [];
+      return adapter ? searchProviders[provider].keys.filter(Boolean).map((key) => ({ provider, key, adapter })) : [];
     });
     current = { searchOrder, searchProviders, registered, probeJobs, snapshot: new Map(), expiresAt: 0, refresh: null };
   }
@@ -182,8 +207,9 @@ export function createUsageService(settings, fetchRequest) {
       while (cursor < probeJobs.length && !deadline.aborted) {
         const { provider, key, adapter } = probeJobs[cursor++];
         try {
+          const headers = adapter.keyHeader ? { [adapter.keyHeader]: key } : { Authorization: 'Bearer ' + key };
           const response = await abortable(() => fetchRequest(adapter.url, {
-            signal: deadline, redirect: 'error', headers: { Authorization: 'Bearer ' + key },
+            signal: deadline, redirect: 'error', headers,
           }), deadline);
           if (!response.ok) { response.body?.cancel().catch(() => {}); continue; }
           const windows = adapter.read(JSON.parse(await responseText(response, 64 * 1024, deadline)));
@@ -216,5 +242,5 @@ export function createUsageService(settings, fetchRequest) {
     return { started_at: started, scope: 'gateway_key', tools: structuredClone(actions), channels };
   }
 
-  return { track, attempt, capture, read, configure, observeSearch, observeFallback, observeUpstream, observeFirstEvent, runtimeStatus };
+  return { track, attempt, capture, read, configure, quotaSource, observeSearch, observeFallback, observeUpstream, observeFirstEvent, runtimeStatus };
 }

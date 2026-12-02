@@ -86,8 +86,10 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
     tinyfish: keyPool('TINYFISH_API_KEY'),
     custom: urlPool('CUSTOM_SEARCH_BASE_URL', 'CUSTOM_SEARCH_API_KEY'),
   };
-  const keenablePublic = seed.KEENABLE_PUBLIC === 'on';
-  if (!searchProviders.keenable.keys.length && keenablePublic) searchProviders.keenable.keys.push(null);
+  const publicSearchProviders = { keenable: seed.KEENABLE_PUBLIC === 'on', parallel: seed.PARALLEL_PUBLIC === 'on' };
+  for (const [provider, enabled] of Object.entries(publicSearchProviders)) {
+    if (enabled && !searchProviders[provider].keys.length) searchProviders[provider].keys.push(null);
+  }
   const supported = Object.keys(searchProviders);
   const searchOrder = [...new Set((seed.SEARCH_ORDER || supported.join(','))
     .split(',').map((name) => name.trim().toLowerCase()).filter(Boolean))];
@@ -144,7 +146,7 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
     pageTimeout: integer('FETCH_TIMEOUT_MS', 12_000, 500, 60_000),
     extractFallback: env.FETCH_PROVIDER_FALLBACK === 'on',
     configuredSearchOrder: searchOrder,
-    keenablePublic,
+    publicSearchProviders,
     searchOrder: searchOrder.filter((name) => searchProviders[name].keys.length &&
       (!Object.hasOwn(searchProviders[name], 'baseUrl') || searchProviders[name].baseUrl)),
     searchProviders,

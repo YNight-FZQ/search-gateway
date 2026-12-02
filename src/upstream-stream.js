@@ -1,4 +1,4 @@
-import { responseParts } from './io.js';
+import { responseParts, sseMessages } from './io.js';
 import { GatewayError } from './settings.js';
 
 const invalid = () => new GatewayError(502, 'New API 返回的模型流不完整或格式无效');
@@ -8,14 +8,12 @@ const slot = (index) => {
 };
 
 async function* events(response, limit, signal) {
-  let buffer = '';
-  let lines = [];
-  const emit = () => {
-    const data = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).replace(/^ /, '')).join('\n');
-    const event = lines.find((line) => line.startsWith('event:'))?.slice(6).trim();
-    lines = [];
-    if (!data) return null;
-    if (data === '[DONE]') return { type: '[DONE]' };
+  for await (const { data, event } of sseMessages(responseParts(response, limit, signal))) {
+    if (!data) continue;
+    if (data === '[DONE]') {
+      yield { type: '[DONE]' };
+      continue;
+    }
     let value;
     try { value = JSON.parse(data); } catch { throw invalid(); }
     if (!value || typeof value !== 'object') throw invalid();
@@ -23,24 +21,8 @@ async function* events(response, limit, signal) {
       const type = value.error?.type ?? value.code;
       throw new GatewayError(type === 'rate_limit_error' ? 429 : 502, 'New API 在模型流中返回了错误', undefined, 'upstream_stream_error');
     }
-    return value.type ? value : { ...value, type: event };
-  };
-  for await (const part of responseParts(response, limit, signal)) {
-    buffer += part;
-    let end;
-    while ((end = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, end).replace(/\r$/, '');
-      buffer = buffer.slice(end + 1);
-      if (line) lines.push(line);
-      else {
-        const event = emit();
-        if (event) yield event;
-      }
-    }
+    yield value.type ? value : { ...value, type: event };
   }
-  if (buffer) lines.push(buffer);
-  const last = emit();
-  if (last) yield last;
 }
 
 function append(target, source, field) {

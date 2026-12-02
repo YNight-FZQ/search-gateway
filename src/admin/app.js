@@ -4,6 +4,7 @@ const PREFIX = '/gateway-admin/api';
 const NAMES = Object.fromEntries(Object.entries(CHANNEL_REFERENCE).map(([id, channel]) => [id, channel.name]));
 const $ = (id) => document.getElementById(id);
 const numbers = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 3 });
+const money = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 9 });
 const KEY_FORMAT = /^[!-~]+$/;
 const SESSION_KEY = 'search-gateway.admin-session';
 const THEME_KEY = 'search-gateway.theme';
@@ -13,6 +14,17 @@ const IMPORT_FILE_TYPES = {
   xls: 'application/vnd.ms-excel',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 };
+const QUOTA_SCOPES = { api_key: '密钥', account_plan: '账户套餐', account_paygo: '账户按量', team: '团队',
+  account_recorded_credits: '账户记账积分', subscription: '订阅', organization: '组织', wallet: '钱包' };
+const QUOTA_PERIODS = { per_second: '每秒', monthly: '每月', billing_period: '账期' };
+const QUOTA_SOURCES = { endpoint: '额度接口', headers: '最近响应头' };
+const QUOTA_UNITS = { requests: '次', credits: '积分', usd: '美元' };
+const PANES = {
+  channels: { title: '搜索渠道', caption: '按列表顺序尝试已启用的渠道。', render: renderChannels },
+  quotas: { title: '渠道额度', caption: '查看各渠道每枚密钥的额度。账户或订阅额度可能由多枚密钥共享。', render: renderQuotas },
+  keys: { title: '网关密钥', caption: '启停或撤销密钥后，保存即应用到新的请求。',
+    render: () => renderKeys($('gateway-list'), config.gatewayKeys) },
+};
 let adminToken = '';
 let config;
 let selected;
@@ -21,7 +33,7 @@ let dirty = false;
 let busy = false;
 let editing;
 let importing;
-let quotas = new Map();
+let quotaSnapshot;
 
 function node(tag, text, className) {
   const item = document.createElement(tag);
@@ -86,10 +98,10 @@ function showLogin(message = '') {
   setStoredValue('sessionStorage', SESSION_KEY, '');
   config = undefined;
   dirty = false;
-  quotas.clear();
+  quotaSnapshot = undefined;
   pane = 'channels';
   selected = undefined;
-  for (const id of ['key-dialog', 'bulk-key-dialog', 'provider-import-dialog']) {
+  for (const id of ['key-dialog', 'bulk-key-dialog', 'provider-import-dialog', 'test-dialog']) {
     if ($(id).open) $(id).close();
   }
   $('key-value').value = '';
@@ -99,6 +111,9 @@ function showLogin(message = '') {
   $('channel-detail').replaceChildren();
   $('gateway-list').replaceChildren();
   $('channel-list').replaceChildren();
+  $('quota-channel').replaceChildren();
+  $('quota-rows').replaceChildren();
+  $('test-exchanges').replaceChildren();
   $('runtime-view').open = false;
   $('runtime-channels').replaceChildren();
   $('runtime-upstream').textContent = '暂无统计';
@@ -120,7 +135,7 @@ function syncActions() {
   $('provider-import-file').disabled = busy;
   $('provider-import-text').disabled = busy || Boolean($('provider-import-file').files?.length);
   $('refresh-quotas').disabled = dirty || busy;
-  $('refresh-quotas').hidden = pane !== 'channels';
+  $('refresh-quotas').hidden = pane !== 'quotas';
   $('refresh-runtime').disabled = busy;
   $('sign-out').disabled = busy;
   $('channels-view').inert = busy;
@@ -129,7 +144,7 @@ function syncActions() {
 
 function changed() {
   dirty = true;
-  quotas.clear();
+  quotaSnapshot = undefined;
   notify('notice', '有待保存的修改');
   syncActions();
 }
@@ -246,7 +261,7 @@ function renderChannels() {
       options.append(label, input);
     }
     if (channel.allowsKeyless) {
-      options.append(checkbox('没有可用密钥时使用免密钥接口', channel.keyless, (keyless) => {
+      options.append(checkbox('没有启用的密钥时使用免密钥搜索', channel.keyless, (keyless) => {
         channel.keyless = keyless; changed(); renderChannels();
       }));
     }
@@ -258,19 +273,12 @@ function renderChannels() {
   if (channel.keyless) actions.append(button('测试免密钥接口', () => testKey(channel, null)));
   actions.append(
     button('批量导入', () => openBulkKeyDialog(channel.keys, channel)),
-    button('添加渠道密钥', () => openKeyDialog(channel.keys, undefined, false), { className: 'primary' }),
+    button('添加渠道密钥', () => openKeyDialog(channel.keys, undefined, channel), { className: 'primary' }),
   );
   header.append(node('h3', '渠道密钥'), actions);
   const rows = node('div', undefined, 'key-list');
   renderKeys(rows, channel.keys, channel);
   panel.append(header, rows);
-}
-
-function quotaText(quota) {
-  const windows = quota?.windows?.filter(({ remaining }) => Number.isFinite(remaining)) ?? [];
-  const window = windows.find(({ window }) => window && window !== 'per_second') ?? windows.at(0);
-  if (!window) return '';
-  return `剩余 ${numbers.format(window.remaining)} ${window.unit === 'requests' ? '次' : '积分'}`;
 }
 
 function renderKeys(container, list, channel) {
@@ -291,15 +299,13 @@ function renderKeys(container, list, channel) {
       meta.append(node('small', `最近请求 ${result}${when}`));
     }
     if (channel && key.cooldownUntil && !key.secret) meta.append(node('small', '冷却至 ' + new Date(key.cooldownUntil).toLocaleString('zh-CN')));
-    const quota = channel ? quotaText(quotas.get(channel.id + ':' + key.id)) : '';
-    if (quota) meta.append(node('small', quota));
     if (!channel && key.usageAdmin) meta.append(node('small', '可查看渠道额度'));
     const actions = node('div', undefined, 'actions');
     const status = !key.enabled ? ['已停用', ''] : key.cooldownUntil && !key.secret ? ['冷却中', 'paused'] : ['已启用', 'live'];
     actions.append(badge(...status));
     if (channel || key.secret) actions.append(button('复制密钥', () => void copyKey(key, channel)));
     if (channel) actions.append(button('测试', () => testKey(channel, key), { disabled: !key.id || Boolean(key.secret) }));
-    actions.append(button('编辑', () => openKeyDialog(list, index, !channel)), button('删除', () => {
+    actions.append(button('编辑', () => openKeyDialog(list, index, channel)), button('删除', () => {
       list.splice(index, 1); changed(); render();
     }, { className: 'danger' }));
     row.append(meta, actions);
@@ -308,18 +314,100 @@ function renderKeys(container, list, channel) {
 }
 
 function render() {
-  const channels = pane === 'channels';
-  $('tab-channels').toggleAttribute('aria-current', channels);
-  $('tab-keys').toggleAttribute('aria-current', !channels);
-  $(channels ? 'tab-channels' : 'tab-keys').setAttribute('aria-current', 'page');
-  $('page-title').textContent = channels ? '搜索渠道' : '网关密钥';
-  $('page-caption').textContent = channels ? '按列表顺序尝试已启用的渠道。' : '启停或撤销密钥后，保存即应用到新的请求。';
-  $('channels-view').hidden = !channels;
-  $('keys-view').hidden = channels;
-  $('runtime-view').hidden = !channels;
-  if (channels) renderChannels();
-  else renderKeys($('gateway-list'), config.gatewayKeys);
+  for (const id of Object.keys(PANES)) {
+    $(id + '-view').hidden = id !== pane;
+    if (id === pane) $('tab-' + id).setAttribute('aria-current', 'page');
+    else $('tab-' + id).removeAttribute('aria-current');
+  }
+  const current = PANES[pane];
+  $('page-title').textContent = current.title;
+  $('page-caption').textContent = current.caption;
+  $('runtime-view').hidden = pane !== 'channels';
+  current.render();
   syncActions();
+}
+
+function quotaOption(value, label) {
+  const option = node('option', label);
+  option.value = value;
+  return option;
+}
+
+function quotaWindow(window) {
+  const details = node('div', undefined, 'quota-window');
+  const scope = [QUOTA_SCOPES[window.scope] ?? '额度', QUOTA_PERIODS[window.window]].filter(Boolean).join(' / ');
+  const unit = QUOTA_UNITS[window.unit] ?? window.unit;
+  const formatter = window.unit === 'usd' ? money : numbers;
+  const metrics = [];
+  for (const [field, label] of [['remaining', '剩余'], ['limit', '上限'], ['used', '已用'], ['plan_credits', '套餐'], ['balance', '余额']]) {
+    if (Number.isFinite(window[field])) metrics.push(`${label} ${formatter.format(window[field])} ${unit}`);
+  }
+  details.append(node('strong', scope), node('span', metrics.join(' · ') || '暂无数值'));
+  if (Number.isFinite(window.remaining) && window.limit > 0) {
+    const bar = node('progress');
+    bar.max = window.limit;
+    bar.value = Math.min(window.remaining, window.limit);
+    bar.setAttribute('aria-label', scope + '剩余额度');
+    bar.toggleAttribute('data-empty', window.remaining === 0);
+    details.append(bar);
+  }
+  return details;
+}
+
+function quotaRow(channel, key, anonymous, records) {
+  const row = node('tr');
+  const name = node('th', NAMES[channel.id] ?? channel.id);
+  name.scope = 'row';
+  const credential = node('td');
+  const meta = node('div', undefined, 'key-meta');
+  meta.append(node('strong', key ? key.label || '待保存密钥' : anonymous ? '免密钥' : '未配置密钥'));
+  if (key) {
+    meta.append(node('span', maskedKey(key), 'masked'));
+    if (key.remark) meta.append(node('small', key.remark, 'key-remark'));
+  }
+  credential.append(meta);
+  let state = channelStatus(channel);
+  if (channel.enabled && key && !key.enabled) state = ['密钥已停用', ''];
+  else if (channel.enabled && anonymous && channel.keys.some((entry) => entry.enabled)) state = ['备用', ''];
+  else if (channel.enabled && key?.cooldownUntil && Date.parse(key.cooldownUntil) > Date.now()) state = ['冷却中', 'paused'];
+  const status = node('td');
+  status.append(badge(...state));
+  const quota = key ? records.get(key.id) : null;
+  const source = quotaSnapshot?.sources?.[channel.id];
+  const values = node('td');
+  if (quota?.windows.length) values.append(...quota.windows.map(quotaWindow));
+  else {
+    let message = '—';
+    if (key || anonymous) {
+      if (dirty) message = '保存配置后可读取';
+      else if (!channel.enabled || key?.enabled === false) message = '已停用';
+      else if (!quotaSnapshot) message = '待查询';
+      else if (!source || anonymous) message = '暂无可读额度';
+      else message = source === 'headers' ? '等待带额度的响应' : '本次未读到额度';
+    }
+    values.append(node('span', message, 'hint'));
+  }
+  const observed = node('td', quota?.observed_at ? new Date(quota.observed_at).toLocaleString('zh-CN') : '—');
+  if (quota && source) observed.append(node('small', QUOTA_SOURCES[source], 'hint quota-source'));
+  row.append(name, credential, status, values, observed);
+  return row;
+}
+
+function renderQuotas() {
+  const picker = $('quota-channel');
+  const selectedChannel = picker.value;
+  picker.replaceChildren(quotaOption('', '全部渠道'),
+    ...config.channels.map(({ id }) => quotaOption(id, NAMES[id] ?? id)));
+  picker.value = selectedChannel;
+  const records = new Map(quotaSnapshot?.channels.flatMap(({ quotas }) => quotas.map(({ keyId, quota }) => [keyId, quota])));
+  const visible = config.channels.filter(({ id }) => !selectedChannel || id === selectedChannel);
+  const rows = visible.flatMap((channel) => {
+    const keys = channel.keys.map((key) => quotaRow(channel, key, false, records));
+    if (channel.keyless || !keys.length) keys.push(quotaRow(channel, null, channel.keyless, records));
+    return keys;
+  });
+  $('quota-rows').replaceChildren(...rows);
+  $('quota-updated').textContent = quotaSnapshot ? '读取于 ' + new Date(quotaSnapshot.readAt).toLocaleString('zh-CN') : '';
 }
 
 async function renderRuntime() {
@@ -344,7 +432,8 @@ async function renderRuntime() {
   }));
 }
 
-function openKeyDialog(list, index, gateway) {
+function openKeyDialog(list, index, channel) {
+  const gateway = !channel;
   const key = list[index];
   editing = { list, index, gateway };
   $('key-dialog-title').textContent = key ? '编辑密钥' : gateway ? '添加网关密钥' : '添加渠道密钥';
@@ -353,6 +442,12 @@ function openKeyDialog(list, index, gateway) {
   $('key-value').required = !key;
   $('key-value').placeholder = key ? '留空保留现有密钥' : '';
   $('key-help').textContent = key ? `当前密钥 ${maskedKey(key)}` : '列表仅显示密钥末四位。';
+  const destination = CHANNEL_REFERENCE[channel?.id]?.keyUrl;
+  const link = $('key-provider-link');
+  link.hidden = !destination;
+  if (destination) link.href = destination;
+  else link.removeAttribute('href');
+  if (channel && !destination && !key) $('key-help').textContent = '访问令牌由实例管理员提供。';
   $('key-remark').value = key?.remark ?? '';
   $('key-enabled').checked = key?.enabled ?? true;
   $('quota-toggle').hidden = !gateway;
@@ -410,14 +505,56 @@ async function update(work, notice = 'notice') {
   } finally { busy = false; syncActions(); }
 }
 
+function exchangeText(firstLine, record) {
+  const lines = [firstLine, ...Object.entries(record.headers).map(([name, value]) => name + ': ' + value)];
+  if (record.body) lines.push('', record.body);
+  if (record.truncated) lines.push('', '正文仅显示已读取的预览。');
+  return lines.join('\n');
+}
+
+function showTestDetails(summary, result) {
+  notify('test-summary', summary, result.ok ? 'success' : 'error');
+  const view = $('test-exchanges');
+  view.replaceChildren();
+  const primary = result.exchanges.find(({ request }) => request.body?.includes('"tools/call"'))
+    ?? result.exchanges.find(({ response }) => !response || response.status >= 400) ?? result.exchanges[0];
+  for (const [index, exchange] of result.exchanges.entries()) {
+    const item = node('details', undefined, 'test-exchange');
+    item.open = exchange === primary;
+    const request = exchange.request;
+    const response = exchange.response;
+    const status = response ? 'HTTP ' + response.status : '未收到响应';
+    item.append(node('summary', `第 ${index + 1} 次请求  ${status}`),
+      node('h3', '发送给渠道'), node('pre', exchangeText(request.method + ' ' + request.url, request)),
+      node('h3', '渠道返回'), node('pre', response ? exchangeText(status, response) : status));
+    view.append(item);
+  }
+  $('test-dialog').showModal();
+}
+
 function testKey(channel, key) {
   if (dirty) { notify('notice', '请先保存配置，再测试密钥', 'error'); return; }
   void update(async () => {
-    const label = key?.label ?? NAMES[channel.id];
+    const label = NAMES[channel.id] + ' ' + (key?.label || (key ? '密钥' : '免密钥'));
     notify('notice', `正在测试 ${label}`);
     const result = await request('/test', 'POST', { channel: channel.id, keyId: key?.id });
-    notify('notice', result.ok ? `${label} 测试成功，返回 ${result.results} 条结果，用时 ${result.elapsedMs} 毫秒`
-      : `${label} 测试失败（HTTP ${result.status}）${result.message}`, result.ok ? 'success' : 'error');
+    const summary = result.ok ? `${label} 测试成功，返回 ${result.results} 条结果，用时 ${result.elapsedMs} 毫秒`
+      : `${label} 测试失败（HTTP ${result.status}）。${result.message}`;
+    notify('notice', summary, result.ok ? 'success' : 'error');
+    showTestDetails(summary, result);
+  });
+}
+
+function refreshQuotas() {
+  if (dirty) return;
+  void update(async () => {
+    notify('notice', '正在读取渠道额度');
+    const result = await request('/quotas');
+    if (result.revision !== config.revision) throw new Error('配置已更新，请重新加载');
+    quotaSnapshot = result;
+    renderQuotas();
+    const count = result.channels.flatMap(({ quotas }) => quotas).filter(({ keyId, quota }) => keyId && quota).length;
+    notify('notice', count ? `已读取 ${count} 枚密钥的额度数据` : '当前渠道暂无可读额度', count ? 'success' : '');
   });
 }
 
@@ -449,8 +586,15 @@ $('sign-in-form').addEventListener('submit', (event) => {
   event.preventDefault();
   if (!$('sign-in-button').disabled) void enterWorkspace($('admin-key').value.trim());
 });
-$('tab-channels').addEventListener('click', () => { pane = 'channels'; render(); });
-$('tab-keys').addEventListener('click', () => { pane = 'keys'; render(); });
+for (const id of Object.keys(PANES)) {
+  $('tab-' + id).addEventListener('click', () => {
+    pane = id;
+    render();
+    if (pane === 'quotas' && !quotaSnapshot) refreshQuotas();
+  });
+}
+$('quota-channel').addEventListener('change', renderQuotas);
+$('test-dialog').addEventListener('close', () => $('test-exchanges').replaceChildren());
 $('sign-out').addEventListener('click', () => {
   if (dirty && !window.confirm('放弃待保存的修改并退出？')) return;
   const token = adminToken;
@@ -460,7 +604,7 @@ $('sign-out').addEventListener('click', () => {
 $('reload').addEventListener('click', () => {
   if (dirty && !window.confirm('放弃待保存的修改并重新加载？')) return;
   void update(async () => {
-    config = await request('/config'); dirty = false; quotas.clear(); render();
+    config = await request('/config'); dirty = false; quotaSnapshot = undefined; render();
     notify('notice', '已加载当前配置', 'success');
   });
 });
@@ -468,34 +612,19 @@ $('save').addEventListener('click', () => void update(async () => {
   const draftKeys = configurationKeys(config);
   const imported = draftKeys.filter((key) => key.imported).length;
   config = await request('/config', 'PUT', config);
-  dirty = false; quotas.clear(); render();
+  dirty = false; quotaSnapshot = undefined; render();
   const skipped = imported ? draftKeys.length - configurationKeys(config).length : 0;
   let message = '配置已保存并生效';
   if (imported) message += `，导入 ${imported - skipped} 枚密钥`;
   if (skipped) message += `，跳过 ${skipped} 枚重复密钥`;
   notify('notice', message, 'success');
 }));
-$('refresh-quotas').addEventListener('click', () => void update(async () => {
-  notify('notice', '正在查询渠道额度');
-  const result = await request('/quotas');
-  if (result.revision !== config.revision) throw new Error('配置已更新，请重新加载');
-  quotas.clear();
-  for (const channel of config.channels) {
-    const savedKeys = channel.keys.filter((key) => key.enabled);
-    const row = result.channels.find(({ provider }) => provider === channel.id);
-    for (const item of row?.quotas ?? []) {
-      const key = savedKeys[item.key_slot - 1];
-      if (key && item.quota) quotas.set(channel.id + ':' + key.id, item.quota);
-    }
-  }
-  renderChannels();
-  notify('notice', quotas.size ? `已读取 ${quotas.size} 枚密钥的额度信息` : '当前渠道暂无可读额度');
-}));
+$('refresh-quotas').addEventListener('click', refreshQuotas);
 $('runtime-view').addEventListener('toggle', () => {
   if ($('runtime-view').open && adminToken) void update(renderRuntime);
 });
 $('refresh-runtime').addEventListener('click', () => void update(renderRuntime));
-$('add-gateway-key').addEventListener('click', () => openKeyDialog(config.gatewayKeys, undefined, true));
+$('add-gateway-key').addEventListener('click', () => openKeyDialog(config.gatewayKeys));
 $('import-gateway-keys').addEventListener('click', () => openBulkKeyDialog(config.gatewayKeys));
 $('cancel-key').addEventListener('click', () => $('key-dialog').close());
 $('key-dialog').addEventListener('close', () => { $('key-value').value = ''; editing = undefined; });

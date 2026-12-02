@@ -13,11 +13,13 @@
     <div class="login-card">
       <div class="login-header">
         <div class="brand"><span class="brand-mark" aria-hidden="true"></span> 搜索网关</div>
-        <select class="theme-select" data-theme-select aria-label="界面主题">
-          <option value="system">跟随系统</option>
-          <option value="light">浅色模式</option>
-          <option value="dark">深色模式</option>
-        </select>
+        <span class="select-control">
+          <select data-theme-select aria-label="界面主题">
+            <option value="system">跟随系统</option>
+            <option value="light">浅色模式</option>
+            <option value="dark">深色模式</option>
+          </select>
+        </span>
       </div>
       <h1>登录管理后台</h1>
       <form id="sign-in-form" method="post">
@@ -34,14 +36,17 @@
       <div class="brand"><span class="brand-mark" aria-hidden="true"></span> 搜索网关</div>
       <nav aria-label="管理菜单">
         <button type="button" id="tab-channels" class="nav-button" aria-current="page">搜索渠道</button>
+        <button type="button" id="tab-quotas" class="nav-button">渠道额度</button>
         <button type="button" id="tab-keys" class="nav-button">网关密钥</button>
       </nav>
       <div class="sidebar-footer">
-        <select class="theme-select" data-theme-select aria-label="界面主题">
-          <option value="system">跟随系统</option>
-          <option value="light">浅色模式</option>
-          <option value="dark">深色模式</option>
-        </select>
+        <span class="select-control">
+          <select data-theme-select aria-label="界面主题">
+            <option value="system">跟随系统</option>
+            <option value="light">浅色模式</option>
+            <option value="dark">深色模式</option>
+          </select>
+        </span>
         <button type="button" id="sign-out" class="nav-button sign-out">退出登录</button>
       </div>
     </aside>
@@ -52,7 +57,7 @@
         <div class="actions">
           <button type="button" id="import-channel-table">表格导入</button>
           <button type="button" id="reload">重新加载</button>
-          <button type="button" id="refresh-quotas">刷新额度</button>
+          <button type="button" id="refresh-quotas" hidden>刷新额度</button>
           <button type="button" id="save" class="primary" disabled>保存配置</button>
         </div>
       </header>
@@ -67,7 +72,7 @@
           </div>
           <button type="button" id="refresh-runtime">刷新状态</button>
         </div>
-        <div class="runtime-table">
+        <div class="table-scroll">
           <table aria-label="搜索渠道运行统计">
             <thead><tr>
               <th scope="col">渠道</th><th scope="col">尝试次数</th><th scope="col">超时率</th>
@@ -85,6 +90,25 @@
           <ul id="channel-list" class="channel-list"></ul>
         </section>
         <section id="channel-detail" class="panel" aria-label="渠道详情"></section>
+      </section>
+
+      <section id="quotas-view" class="panel" aria-label="渠道额度明细" hidden>
+        <div class="panel-heading">
+          <div class="actions">
+            <label for="quota-channel" class="control-label">筛选渠道</label>
+            <span class="select-control"><select id="quota-channel"></select></span>
+          </div>
+          <p id="quota-updated" class="hint"></p>
+        </div>
+        <div class="table-scroll">
+          <table class="quota-table" aria-label="搜索渠道和密钥额度">
+            <thead><tr>
+              <th scope="col">渠道</th><th scope="col">密钥</th><th scope="col">状态</th>
+              <th scope="col">额度明细</th><th scope="col">数据时间</th>
+            </tr></thead>
+            <tbody id="quota-rows"></tbody>
+          </table>
+        </div>
       </section>
 
       <section id="keys-view" class="panel keys-view" aria-labelledby="keys-heading" hidden>
@@ -105,7 +129,10 @@
       <h2 id="key-dialog-title"></h2>
       <label for="key-label" class="field">名称</label>
       <input id="key-label" type="text" maxlength="80" placeholder="例如 生产环境">
-      <label for="key-value" class="field">完整密钥</label>
+      <div class="field field-row">
+        <label for="key-value">完整密钥</label>
+        <a class="provider-docs" id="key-provider-link" target="_blank" rel="noreferrer" hidden>获取 API 密钥</a>
+      </div>
       <input id="key-value" type="password" maxlength="4096" autocomplete="off" autocapitalize="off" spellcheck="false">
       <p id="key-help" class="hint"></p>
       <label for="key-remark" class="field">备注（选填）</label>
@@ -145,7 +172,7 @@
       <details class="provider-examples">
         <summary>查看渠道密钥示例</summary>
         <label for="provider-example-channel" class="field">提供商</label>
-        <select id="provider-example-channel"></select>
+        <span class="select-control"><select id="provider-example-channel"></select></span>
         <div class="provider-example" role="status">
           <code id="provider-example-key"></code>
           <p class="hint" id="provider-example-note"></p>
@@ -162,6 +189,14 @@
         <button type="button" id="cancel-provider-import">取消</button>
         <button type="submit" id="apply-provider-import" class="primary">应用到草稿</button>
       </div>
+    </form>
+  </dialog>
+  <dialog id="test-dialog" class="test-dialog" aria-labelledby="test-title">
+    <h2 id="test-title">渠道测试详情</h2>
+    <p id="test-summary" class="notice" role="status"></p>
+    <div id="test-exchanges"></div>
+    <form method="dialog" class="actions dialog-actions">
+      <button type="submit">关闭</button>
     </form>
   </dialog>
 </body>
