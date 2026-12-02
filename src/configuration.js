@@ -53,32 +53,46 @@ export function materializeConfiguration(data, adminKey) {
     usageAdminOwners: new Set(activeKeys.filter((key) => key.usageAdmin).map((key) => key.hash)) };
 }
 
+const MAX_CHANNEL_KEYS = 256;
+const MAX_GATEWAY_KEYS = 4096;
 const keyInput = z.object({ id: z.uuid().optional(), label: z.string().trim().max(80), enabled: z.boolean(),
-  secret: z.string().trim().min(1).max(4096).regex(/^[!-~]+$/).optional() });
+  secret: z.string().trim().min(1).max(4096).regex(/^[!-~]+$/).optional(), imported: z.boolean().optional() });
 const updateInput = z.object({ revision: z.number().int().nonnegative(),
   channels: z.array(z.object({ id: z.string(), enabled: z.boolean(), baseUrl: z.string().trim().max(2048), keyless: z.boolean(),
-    keys: z.array(keyInput).max(256) })).max(20),
-  gatewayKeys: z.array(keyInput.extend({ usageAdmin: z.boolean() })).max(4096),
+    keys: z.array(keyInput).max(MAX_CHANNEL_KEYS * 2) })).max(20),
+  gatewayKeys: z.array(keyInput.extend({ usageAdmin: z.boolean() })).max(MAX_GATEWAY_KEYS * 2),
 });
 
 function resolveKeys(items, original, gateway) {
   const prior = new Map(original.map((key) => [key.id, key]));
   const seenIds = new Set();
   const seenKeys = new Set();
-  return items.map((item, index) => {
+  const keys = [];
+  // 先保留普通草稿中的记录，再导入新密钥，避免重复项覆盖原有配置。
+  const ordered = items.filter((item) => !item.imported).concat(items.filter((item) => item.imported));
+  for (const item of ordered) {
+    if (item.imported && item.id) throw new GatewayError(400, '批量导入只能添加新密钥');
     const previous = item.id ? prior.get(item.id) : null;
     if (item.id && (!previous || seenIds.has(item.id))) throw new GatewayError(400, '密钥记录不存在或重复');
     if (!previous && !item.secret) throw new GatewayError(400, '新增密钥须填写完整密钥');
-    const id = item.id ?? randomUUID();
-    seenIds.add(id);
-    const label = item.label || `${gateway ? '客户端密钥' : '密钥'} ${index + 1}`;
     const value = gateway ? item.secret ? tokenOwner(item.secret) : previous.hash : item.secret ?? previous.secret;
-    if (seenKeys.has(value)) throw new GatewayError(400, '同一列表内不能重复配置相同密钥');
+    if (seenKeys.has(value)) {
+      if (item.imported) continue;
+      throw new GatewayError(400, '同一列表内不能重复配置相同密钥');
+    }
+    const id = item.id ?? randomUUID();
+    const label = item.label || `${gateway ? '客户端密钥' : '密钥'} ${keys.length + 1}`;
+    seenIds.add(id);
     seenKeys.add(value);
-    return gateway ? { id, label, enabled: item.enabled, hash: value,
+    keys.push(gateway ? { id, label, enabled: item.enabled, hash: value,
       masked: item.secret ? mask(item.secret) : previous.masked, usageAdmin: item.usageAdmin }
-      : { id, label, enabled: item.enabled, secret: value };
-  });
+      : { id, label, enabled: item.enabled, secret: value });
+  }
+  const limit = gateway ? MAX_GATEWAY_KEYS : MAX_CHANNEL_KEYS;
+  if (keys.length > limit) {
+    throw new GatewayError(400, `${gateway ? '网关' : '每个搜索渠道'}最多可保存 ${limit} 枚密钥`);
+  }
+  return keys;
 }
 
 function applyInput(body, current) {

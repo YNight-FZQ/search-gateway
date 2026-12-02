@@ -5,6 +5,7 @@ const NAMES = {
 };
 const $ = (id) => document.getElementById(id);
 const numbers = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 3 });
+const KEY_FORMAT = /^[!-~]+$/;
 let adminKey = '';
 let config;
 let selected;
@@ -12,6 +13,7 @@ let pane = 'channels';
 let dirty = false;
 let busy = false;
 let editing;
+let importing;
 let quotas = new Map();
 
 function node(tag, text, className) {
@@ -68,6 +70,7 @@ function showLogin(message = '') {
   pane = 'channels';
   selected = undefined;
   $('key-value').value = '';
+  $('bulk-key-values').value = '';
   $('channel-detail').replaceChildren();
   $('gateway-list').replaceChildren();
   $('channel-list').replaceChildren();
@@ -176,7 +179,10 @@ function renderChannels() {
   const header = node('div', undefined, 'section-heading');
   const actions = node('div', undefined, 'actions');
   if (channel.keyless) actions.append(button('测试免密钥接口', () => testKey(channel, null)));
-  actions.append(button('添加渠道密钥', () => openKeyDialog(channel.keys, undefined, false), { className: 'primary' }));
+  actions.append(
+    button('批量导入', () => openBulkKeyDialog(channel.keys, channel)),
+    button('添加渠道密钥', () => openKeyDialog(channel.keys, undefined, false), { className: 'primary' }),
+  );
   header.append(node('h3', '渠道密钥'), actions);
   const rows = node('div', undefined, 'key-list');
   renderKeys(rows, channel.keys, channel);
@@ -198,7 +204,8 @@ function renderKeys(container, list, channel) {
   container.replaceChildren(...list.map((key, index) => {
     const row = node('div', undefined, 'key-row');
     const meta = node('div', undefined, 'key-meta');
-    meta.append(node('strong', key.label), node('span', key.secret ? '新密钥待保存' : key.masked, 'masked'));
+    const label = key.label || `${channel ? '密钥' : '客户端密钥'} ${index + 1}`;
+    meta.append(node('strong', label), node('span', key.secret ? '新密钥待保存' : key.masked, 'masked'));
     if (channel && key.lastStatus != null && !key.secret) {
       const result = typeof key.lastStatus === 'number' ? `HTTP ${key.lastStatus}` : key.lastStatus;
       const when = key.lastAttemptAt ? ' · ' + new Date(key.lastAttemptAt).toLocaleString('zh-CN') : '';
@@ -273,6 +280,19 @@ function openKeyDialog(list, index, gateway) {
   $('key-dialog').showModal();
 }
 
+function openBulkKeyDialog(list, channel) {
+  importing = { list, gateway: !channel };
+  $('bulk-key-title').textContent = channel ? `批量导入 ${NAMES[channel.id] ?? channel.id} 密钥` : '批量导入网关密钥';
+  $('bulk-key-values').value = '';
+  $('bulk-key-commas').checked = false;
+  notify('bulk-key-notice', '');
+  $('bulk-key-dialog').showModal();
+}
+
+function configurationKeys(data) {
+  return data.channels.flatMap((channel) => channel.keys).concat(data.gatewayKeys);
+}
+
 async function update(work) {
   if (busy) return;
   busy = true;
@@ -323,9 +343,15 @@ $('reload').addEventListener('click', () => {
   });
 });
 $('save').addEventListener('click', () => void update(async () => {
+  const draftKeys = configurationKeys(config);
+  const imported = draftKeys.filter((key) => key.imported).length;
   config = await request('/config', 'PUT', config);
   dirty = false; quotas.clear(); render();
-  notify('notice', '配置已保存并生效', 'success');
+  const skipped = imported ? draftKeys.length - configurationKeys(config).length : 0;
+  let message = '配置已保存并生效';
+  if (imported) message += `，导入 ${imported - skipped} 枚密钥`;
+  if (skipped) message += `，跳过 ${skipped} 枚重复密钥`;
+  notify('notice', message, 'success');
 }));
 $('refresh-quotas').addEventListener('click', () => void update(async () => {
   notify('notice', '正在查询渠道额度');
@@ -348,13 +374,14 @@ $('runtime-view').addEventListener('toggle', () => {
 });
 $('refresh-runtime').addEventListener('click', () => void update(renderRuntime));
 $('add-gateway-key').addEventListener('click', () => openKeyDialog(config.gatewayKeys, undefined, true));
+$('import-gateway-keys').addEventListener('click', () => openBulkKeyDialog(config.gatewayKeys));
 $('cancel-key').addEventListener('click', () => $('key-dialog').close());
 $('key-dialog').addEventListener('close', () => { $('key-value').value = ''; editing = undefined; });
 $('key-form').addEventListener('submit', (event) => {
   event.preventDefault();
   const { list, index, gateway } = editing;
   const secret = $('key-value').value.trim();
-  if (secret && !/^[!-~]+$/.test(secret)) { notify('key-notice', '密钥只能使用无空格的 ASCII 字符', 'error'); return; }
+  if (secret && !KEY_FORMAT.test(secret)) { notify('key-notice', '密钥只能使用无空格的 ASCII 字符', 'error'); return; }
   if (index === undefined && !secret) { notify('key-notice', '请填写完整密钥', 'error'); return; }
   const previous = list[index];
   const key = { ...previous, label: $('key-label').value.trim() || previous?.label || '新密钥', enabled: $('key-enabled').checked };
@@ -363,4 +390,39 @@ $('key-form').addEventListener('submit', (event) => {
   if (index === undefined) list.push(key);
   else list[index] = key;
   $('key-dialog').close(); changed(); render();
+});
+$('cancel-bulk-key').addEventListener('click', () => $('bulk-key-dialog').close());
+$('bulk-key-dialog').addEventListener('close', () => { $('bulk-key-values').value = ''; importing = undefined; });
+$('bulk-key-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const { list, gateway } = importing;
+  const separator = $('bulk-key-commas').checked ? /[\r\n,，]+/ : /[\r\n]+/;
+  const secrets = $('bulk-key-values').value.split(separator).map((value) => value.trim()).filter(Boolean);
+  const notice = 'bulk-key-notice';
+  if (!secrets.length) { notify(notice, '请粘贴要导入的密钥', 'error'); return; }
+  const invalid = secrets.findIndex((secret) => secret.length > 4096 || !KEY_FORMAT.test(secret));
+  if (invalid !== -1) {
+    notify(notice, `第 ${invalid + 1} 枚密钥须为 1 到 4096 个无空格的 ASCII 字符`, 'error');
+    return;
+  }
+  if (secrets.includes(adminKey)) { notify(notice, '请移除与管理员密钥相同的项', 'error'); return; }
+  const draftSecrets = new Set(list.map((key) => key.secret));
+  const additions = [...new Set(secrets)].filter((secret) => !draftSecrets.has(secret));
+  if (!additions.length) { notify(notice, '这些密钥已在草稿中', 'error'); return; }
+  const limit = gateway ? 4096 : 256;
+  if (list.filter((key) => key.imported).length + additions.length > limit) {
+    notify(notice, `每张列表最多可保存 ${limit} 枚密钥，请减少本次导入数量`, 'error');
+    return;
+  }
+  for (const secret of additions) {
+    const key = { secret, label: '', enabled: true, imported: true };
+    if (gateway) key.usageAdmin = false;
+    list.push(key);
+  }
+  $('bulk-key-dialog').close();
+  changed(); render();
+  const skipped = secrets.length - additions.length;
+  const duplicates = skipped ? `，跳过 ${skipped} 枚重复密钥` : '';
+  notify('notice', `已加入 ${additions.length} 枚密钥${duplicates}。点击「保存配置」使其生效。`, 'success');
+  $('save').focus();
 });

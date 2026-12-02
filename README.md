@@ -12,7 +12,7 @@
 image: ghcr.io/ynight-fzq/search-gateway:latest
 ```
 
-`latest` 跟随正式版本，指定 `:0.2.0` 可固定到对应版本。使用 WUD（容器更新监控器）跟随 `latest` 时，为网关容器加上 `wud.watch=true` 和 `wud.watch.digest=true`。自动更新由 WUD 中已配置的 Docker 触发器执行。 [WUD 更新触发器](https://github.com/getwud/wud/blob/9.8.0/website/docs/configuration/triggers/README.md)
+`latest` 跟随正式版本，指定 `:0.2.1` 可固定到对应版本。使用 WUD（容器更新监控器）跟随 `latest` 时，为网关容器加上 `wud.watch=true` 和 `wud.watch.digest=true`。自动更新由 WUD 中已配置的 Docker 触发器执行。 [WUD 更新触发器](https://github.com/getwud/wud/blob/9.8.0/website/docs/configuration/triggers/README.md)
 
 从源码部署的步骤如下。
 
@@ -128,6 +128,8 @@ docker compose logs --since=30m --no-log-prefix search-gateway \
 3. 输入管理员密钥登录。先在页面编辑渠道、顺序和两类密钥，再点「保存配置」。保存后的配置对新的 HTTP 请求和 WebSocket 握手即时生效。
 
 搜索渠道页可启停和排序 12 个渠道，管理每个渠道的多枚密钥，并单独测试已保存的密钥。网关密钥页可新增、替换、停用和删除客户端密钥，也可分配查看上游额度的权限。客户端密钥用于模型调用时，要与实际 New API 令牌匹配。
+
+打开某个搜索渠道或「网关密钥」，点击「批量导入」后每行粘贴一枚密钥。粘贴逗号分隔的列表时，勾选「同时按中文或英文逗号分隔」。点击「应用到草稿」，再点「保存配置」使密钥生效。导入会跳过重复密钥，新增网关密钥的额度查看权限可单独开启。
 
 搜索渠道页的「运行状态」显示 New API 最近一次响应头耗时、联网对话首个流事件耗时，以及各渠道的超时率、额度错误、切换次数和最近成功时间。统计从进程启动时累计。
 

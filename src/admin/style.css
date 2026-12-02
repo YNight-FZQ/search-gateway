@@ -15,7 +15,7 @@
 [hidden] { display: none !important; }
 body { margin: 0; min-width: 300px; }
 h1, h2, h3, p { margin: 0; }
-button, input { font: inherit; }
+button, input, textarea { font: inherit; }
 button {
   padding: 9px 13px; color: var(--ink); background: var(--surface); border: 1px solid var(--line);
   border-radius: 7px; font-size: 13px; font-weight: 600; cursor: pointer; min-height: 37px;
@@ -25,11 +25,12 @@ button:disabled { opacity: .5; cursor: default; }
 button.primary { background: var(--accent); border-color: var(--accent); color: white; }
 button.primary:hover:not(:disabled) { background: var(--accent-dark); border-color: var(--accent-dark); }
 button.danger { color: var(--danger); }
-button:focus-visible, input:focus-visible { outline: 2px solid #6483ef; outline-offset: 2px; }
-input[type="text"], input[type="password"], input[type="url"] {
+button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid #6483ef; outline-offset: 2px; }
+input[type="text"], input[type="password"], input[type="url"], textarea {
   width: 100%; min-height: 43px; border: 1px solid #cbd5e4; border-radius: 7px;
   padding: 9px 11px; color: var(--ink); background: var(--surface); font-size: 14px;
 }
+textarea { display: block; resize: vertical; font-family: ui-monospace, monospace; }
 input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
 .brand { display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 750; white-space: nowrap; }
 .brand-mark {
@@ -117,8 +118,8 @@ dialog::backdrop { background: #14234167; }
 dialog .hint { margin: 5px 0 12px; }
 dialog .check-label { display: flex; margin-top: 12px; }
 .dialog-actions { justify-content: flex-end; margin-top: 12px; }
-#key-notice:empty { display: none; }
-#key-notice { margin-top: 12px; }
+dialog .notice:empty { display: none; }
+dialog .notice { margin-top: 12px; }
 @media (max-width: 980px) {
   .main-content { padding-inline: 22px; }
   .workspace { grid-template-columns: 155px minmax(0, 1fr); }

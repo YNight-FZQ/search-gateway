@@ -75,7 +75,10 @@
       <section id="keys-view" class="panel keys-view" aria-labelledby="keys-heading" hidden>
         <div class="panel-heading">
           <div><h2 id="keys-heading">客户端访问密钥</h2><p>用于模型、独立搜索接口和 MCP 客户端。</p></div>
-          <button type="button" id="add-gateway-key" class="primary">添加网关密钥</button>
+          <div class="actions">
+            <button type="button" id="import-gateway-keys">批量导入</button>
+            <button type="button" id="add-gateway-key" class="primary">添加网关密钥</button>
+          </div>
         </div>
         <div id="gateway-list" class="key-list"></div>
       </section>
@@ -95,6 +98,20 @@
       <p id="key-notice" class="notice" role="status"></p>
       <div class="actions dialog-actions">
         <button type="button" id="cancel-key">取消</button>
+        <button type="submit" class="primary">应用到草稿</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="bulk-key-dialog" aria-labelledby="bulk-key-title">
+    <form id="bulk-key-form" method="dialog">
+      <h2 id="bulk-key-title"></h2>
+      <label for="bulk-key-values" class="field">完整密钥</label>
+      <textarea id="bulk-key-values" rows="8" placeholder="每行粘贴一枚密钥" autocomplete="off"
+        autocapitalize="off" spellcheck="false" required></textarea>
+      <label class="check-label"><input id="bulk-key-commas" type="checkbox"> 同时按中文或英文逗号分隔</label>
+      <p id="bulk-key-notice" class="notice" role="status"></p>
+      <div class="actions dialog-actions">
+        <button type="button" id="cancel-bulk-key">取消</button>
         <button type="submit" class="primary">应用到草稿</button>
       </div>
     </form>

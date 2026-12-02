@@ -128,6 +128,44 @@ test('运行状态由管理员读取，显示上游、流式首事件以及渠�
   assert.ok(brave.lastSuccessAt);
 });
 
+test('批量保存跳过渠道和客户端的重复密钥，并优先保留已有记录', async (t) => {
+  const { directory, file } = dataFile();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = await start(t, file);
+  const draft = await (await f.admin()).json();
+  const tavily = draft.channels.find((channel) => channel.id === 'tavily');
+  const imported = (secret) => ({ label: '', enabled: true, imported: true, secret });
+  tavily.keys[0].enabled = false;
+  const oldTavily = { ...tavily.keys[0] };
+  const oldClient = { ...draft.gatewayKeys[0] };
+  const newTavily = 'fixture-tavily-bulk-added';
+  tavily.keys.unshift(imported(TAVILY_BAD), imported(newTavily));
+  tavily.keys.push(...Array.from({ length: 256 }, () => imported(TAVILY_OK)));
+  draft.gatewayKeys.unshift(
+    { ...imported(CLIENT), usageAdmin: false },
+    { ...imported(NEW_CLIENT), usageAdmin: false },
+    { ...imported(NEW_CLIENT), usageAdmin: true },
+  );
+
+  const saved = await f.admin({ method: 'PUT', body: draft });
+  assert.equal(saved.status, 200);
+  const body = await saved.text();
+  assert.ok(!body.includes(newTavily) && !body.includes(NEW_CLIENT));
+  const config = JSON.parse(body);
+  const tavilyKeys = config.channels.find((channel) => channel.id === 'tavily').keys;
+  assert.equal(tavilyKeys.length, 3);
+  assert.deepEqual(tavilyKeys[0], oldTavily);
+  assert.equal(tavilyKeys[2].label, '密钥 3');
+  assert.equal(config.gatewayKeys.length, 2);
+  assert.deepEqual(config.gatewayKeys[0], oldClient);
+  assert.equal(config.gatewayKeys[1].usageAdmin, false);
+  assert.equal((await f.search(NEW_CLIENT)).status, 200);
+
+  config.gatewayKeys.push({ label: '手动重复', enabled: true, usageAdmin: false, secret: NEW_CLIENT });
+  assert.equal((await f.admin({ method: 'PUT', body: config })).status, 400);
+  assert.equal((await (await f.admin()).json()).gatewayKeys.length, 2);
+});
+
 test('后台保存和重启后，对话使用实际启用的搜索渠道决定是否提供搜索工具', async (t) => {
   const { directory, file } = dataFile();
   t.after(() => rmSync(directory, { recursive: true, force: true }));
