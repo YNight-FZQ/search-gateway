@@ -3,9 +3,9 @@ import { EventEmitter, once } from 'node:events';
 import { createServer, get, request } from 'node:http';
 import { test } from 'node:test';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { createLogger } from '../src/logger.js';
-import { createGateway } from '../src/server.js';
-import { readSettings } from '../src/settings.js';
+import { createLogger } from '../apps/gateway/src/observability/logger.js';
+import { createGateway } from '../apps/gateway/src/http/server.js';
+import { readSettings } from '../apps/gateway/src/config/settings.js';
 
 const ARTICLE = 'https://news.example.org/release';
 const NEXT = 'https://news.example.org/details';

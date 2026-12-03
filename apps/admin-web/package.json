@@ -1,0 +1,16 @@
+{
+  "name": "@search-gateway/admin-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "svelte-check --tsconfig ./tsconfig.json && vite build"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.3.2",
+    "svelte": "5.59.2",
+    "svelte-check": "^4.3.4",
+    "typescript": "5.9.3",
+    "vite": "8.4.1"
+  }
+}

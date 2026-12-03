@@ -1,8 +1,8 @@
 # New API 搜索与网页正文网关
 
-网关部署在 New API 前面，为模型对话提供联网搜索和网页正文抓取，也支持直接调用 HTTP（超文本传输协议）接口和启用 MCP（模型上下文协议）入口。可配置 12 个搜索渠道，每个渠道都支持多枚密钥。可启用独立鉴权的后台管理渠道和客户端密钥。 [设计说明](./DESIGN.md)
+网关部署在 New API 前面，为模型对话提供联网搜索和网页正文抓取，也支持直接调用 HTTP（超文本传输协议）接口和启用 MCP（模型上下文协议）入口。可配置 12 个搜索渠道，每个渠道都支持多枚密钥。可启用独立鉴权的后台管理渠道和客户端密钥。 [设计说明](./docs/DESIGN.md)
 
-生产部署可以直接拉取 GitHub 构建的镜像。需要从源码运行时，可在版本发布页下载源码 ZIP，再按使用说明配置。 [容器镜像](https://github.com/YNight-FZQ/search-gateway/pkgs/container/search-gateway) · [GitHub 版本下载](https://github.com/YNight-FZQ/search-gateway/releases/latest) · [使用说明](./使用说明.md)
+生产部署可以直接拉取 GitHub 构建的镜像。需要从源码运行时，可在版本发布页下载源码 ZIP，再按使用说明配置。 [容器镜像](https://github.com/YNight-FZQ/search-gateway/pkgs/container/search-gateway) · [GitHub 版本下载](https://github.com/YNight-FZQ/search-gateway/releases/latest) · [使用说明](./docs/使用说明.md)
 
 ## 同机部署
 
@@ -53,17 +53,17 @@ location / {
 }
 ```
 
-也可以直接用 Node.js 22.5 或更新版本运行。`.env` 中的上游地址此时可直接使用当前进程能访问的本机地址。
+也可以直接用 Node.js 22.12 或更新版本运行。`.env` 中的上游地址此时可直接使用当前进程能访问的本机地址。
 
 ```sh
 npm ci
-npm test
-node --experimental-sqlite --env-file=.env src/main.js
+npm run build
+node --experimental-sqlite --env-file=.env apps/gateway/src/main.js
 ```
 
 ### 配置项
 
-所有环境变量的默认值、取值范围、密钥别名和生效方式见[环境变量配置说明](./环境变量说明.md)。
+所有环境变量的默认值、取值范围、密钥别名和生效方式见[环境变量配置说明](./docs/环境变量说明.md)。
 
 | 环境变量 | 默认值与行为 |
 | --- | --- |
@@ -93,7 +93,7 @@ node --experimental-sqlite --env-file=.env src/main.js
 | `MAX_BODY_MB` | 默认 32 MiB（二进制兆字节），限制网关解析的请求体大小。 |
 | `ACCESS_LOG`、`LOG_LEVEL`、`LOG_CLIENT_IP` | 默认开启请求日志，级别为 `info`，客户端 IP 默认留空。 [请求日志](#请求日志) |
 
-默认鉴权用环境变量或管理后台维护的密钥列表校验模型、独立工具、MCP 调用和 WebSocket 握手。使用完整密钥，保留实际的 `sk-` 前缀。`NEW_API_AUTH=on` 将原生 New API 请求的校验交给可信后端，网关专属接口继续使用网关密钥。`GET /healthz` 和来源获准的浏览器跨域预检可直接访问。 [鉴权与路径](./同域名路由说明.md)
+默认鉴权用环境变量或管理后台维护的密钥列表校验模型、独立工具、MCP 调用和 WebSocket 握手。使用完整密钥，保留实际的 `sk-` 前缀。`NEW_API_AUTH=on` 将原生 New API 请求的校验交给可信后端，网关专属接口继续使用网关密钥。`GET /healthz` 和来源获准的浏览器跨域预检可直接访问。 [鉴权与路径](./docs/同域名路由说明.md)
 
 同时使用模型和网页工具时，把用户已有的 New API 令牌写入列表。模型请求转发原密钥，由 New API 校验和计量。仅调用独立搜索或抓取时，可以配置单独的网关密钥，运行工具无需调用 New API 的模型列表接口。搜索和提取消耗渠道额度，缓存、独立接口限流和 Codex 出处编号按网关密钥隔离。
 
@@ -113,7 +113,7 @@ node --experimental-sqlite --env-file=.env src/main.js
 
 排查流式失败时同时看 `status_code` 和 `error_status_code`。例如已发送 HTTP `200` 后模型续答返回 `503`，前者保持 `200`，后者记 `503`，`outcome` 为 `error`。连接提前关闭且无法归因为上游错误时，`outcome` 为 `aborted`。常见的 `error_code` 包括 `gateway_auth_required`（鉴权失败）、`direct_request_rate_limit`（接口限流）、`web_operation_rate_limit`（网页操作限流）和 `web_request_timeout`（联网请求总时限）。
 
-日志只记录预定义路由和诊断字段。密钥、Cookie、查询参数、提示词、搜索词和抓取正文均排除在外。需要查客户端 IP 时，设置 `LOG_CLIENT_IP=on`，地址来自可信代理链。将 `LOG_LEVEL` 设为 `debug` 可查看请求开始、成功的健康检查和因冷却而跳过的密钥。`ACCESS_LOG=off` 可关闭请求事件。 [环境变量说明](./环境变量说明.md)
+日志只记录预定义路由和诊断字段。密钥、Cookie、查询参数、提示词、搜索词和抓取正文均排除在外。需要查客户端 IP 时，设置 `LOG_CLIENT_IP=on`，地址来自可信代理链。将 `LOG_LEVEL` 设为 `debug` 可查看请求开始、成功的健康检查和因冷却而跳过的密钥。`ACCESS_LOG=off` 可关闭请求事件。 [环境变量说明](./docs/环境变量说明.md)
 
 ```sh
 docker compose logs --tail=100 search-gateway
@@ -133,17 +133,17 @@ docker compose logs --since=30m --no-log-prefix search-gateway \
 
 打开某个搜索渠道或「网关密钥」，点击「批量导入」后每行粘贴一枚密钥。粘贴逗号分隔的列表时，勾选「同时按中文或英文逗号分隔」。点击「应用到草稿」，再点「保存配置」使密钥生效。导入会跳过重复密钥，新增网关密钥的额度查看权限可单独开启。
 
-「搜索渠道」的「表格导入」支持同时为多个提供商添加密钥。可下载 Excel 或 CSV 模板，也可粘贴提供商、密钥、备注三列，或上传 CSV、TSV 和 Excel（`.xlsx` 或 `.xls`）文件。Excel 模板可在「填写密钥」工作表下拉选择提供商，并在「渠道示例」工作表查看密钥示例。备注可选，Excel 导入读取第一张工作表。应用到草稿后，通过「保存配置」确认导入。 [表格示例](./使用说明.md#用管理后台维护密钥)
+「搜索渠道」的「表格导入」支持同时为多个提供商添加密钥。可下载 Excel 或 CSV 模板，也可粘贴提供商、密钥、备注三列，或上传 CSV、TSV 和 Excel（`.xlsx` 或 `.xls`）文件。Excel 模板可在「填写密钥」工作表下拉选择提供商，并在「渠道示例」工作表查看密钥示例。备注可选，Excel 导入读取第一张工作表。应用到草稿后，通过「保存配置」确认导入。 [表格示例](./docs/使用说明.md#用管理后台维护密钥)
 
 搜索渠道页的「运行状态」显示 New API 最近一次响应头耗时、联网对话首个流事件耗时，以及各渠道的超时率、额度错误、切换次数和最近成功时间。统计从进程启动时累计。
 
-后台初次启动时把环境变量里的渠道、密钥和权限导入 SQLite。数据库 `gateway.sqlite` 成为这部分配置的来源。升级时保留 `gateway-data` 数据卷。移除 `GATEWAY_ADMIN_KEY` 可关闭后台入口。列表显示密钥末四位。管理员可以在渠道密钥旁点击「复制密钥」取得原值。数据库仅保留已保存网关客户端密钥的校验指纹和遮盖后的尾号，因此这些密钥的原值无法取回。
+后台初次启动时把环境变量里的渠道、密钥和权限导入 SQLite。数据库 `gateway.sqlite` 成为这部分配置的来源。升级时保留 `gateway-data` 数据卷。移除 `GATEWAY_ADMIN_KEY` 可关闭后台入口。列表显示密钥末四位。管理员可以在渠道密钥旁点击「复制密钥」取得原值。普通网关客户端密钥默认保存校验指纹和尾号，通过「复制 MCP 配置」验证原值后可额外保存加密副本。
 
 登录后，浏览器用当前标签页的 `sessionStorage` 保存最长有效 8 小时的登录凭证，刷新可恢复登录。退出登录或网关重启后需要重新登录。界面主题提供跟随系统、浅色和深色三种选择。
 
 ## 同域名访问 New API 后台
 
-切换整个公网域名前，先核对原生接口鉴权和媒体链接。 [同域名路由说明](./同域名路由说明.md)
+切换整个公网域名前，先核对原生接口鉴权和媒体链接。 [同域名路由说明](./docs/同域名路由说明.md)
 
 启用网页代理后，同一个公网域名提供以下入口。
 
@@ -247,6 +247,8 @@ curl -fsS http://127.0.0.1:8080/v1/fetch \
 
 在服务器 `.env` 中设置 `MCP_ENABLED=on`，按同机部署步骤启动网关。客户端选择 **Streamable HTTP（流式 HTTP 传输）**，网址填 `https://gateway.example.org/v1/mcp`。请求头填 `Authorization: Bearer 你的网关密钥`，密钥须已在网关列表中启用。使用浏览器直连时，把浏览器应用的来源加入 `MCP_ALLOWED_ORIGINS`。 [传输规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
 
+在管理后台打开「网关密钥 → 复制 MCP 配置」。没有启用的密钥时，后台会自动创建并复制一枚仅能调用 `/v1/mcp` 的专用密钥。已有启用密钥时，可以选择其中一枚或创建新密钥。首次使用旧密钥时需填写完整原值。把复制的配置和说明交给 Agent。加密副本由 `GATEWAY_ADMIN_KEY` 保护，更换管理员密钥后，后台再次复制时需验证原值。
+
 | 工具 | 输入与结果 |
 | --- | --- |
 | `web_search` | 必填 `query`，可选 `max_results`、`topic`、`recency`（天）和域名限制。返回实际渠道和结果摘要。 |
@@ -333,6 +335,20 @@ api_key = "你的 New API 令牌"
 使用 `npm test` 复跑本地 HTTP（应用协议）回归。测试覆盖三种模型协议及上下游流式、渠道回退、独立工具协议、混合调用、DNS 与跳转防护、解压大小、缓存、鉴权和取消。日期样本仅存在于模拟目标网页的正文。
 
 截至 2026 年 12 月 1 日，独立验收用真实 Codex CLI 0.157.0、Claude Code 2.1.319、OpenCode 1.19.6、MiMo Code 0.1.18、Hermes Agent v0.23.5，以及 WorkBuddy 5.9.3 的随附命令行运行器联调了模型通道。Kimi Code CLI 2.8.1 验证原生搜索及抓取。DSH 验证了官方发布的 `@deepseek-ai/dsh-web-deepseek-api@0.2.1-rc.2` 组件，完整客户端流程待测。上述联调使用模拟模型上游、模拟搜索服务和受控原文。公网正文另实测 `https://example.com/`。Qoder、各搜索渠道真实密钥、Codex WebSocket 网页行为和生产部署待验收。Compose 配置检查通过。本机 Docker 引擎不可用，镜像构建与容器启动待验证。
+
+## 项目结构与本地开发
+
+| 目录 | 职责 |
+| --- | --- |
+| `apps/gateway/src/` | Node.js 网关，包含 HTTP 请求分流、New API 代理、联网工具、MCP、管理接口、SQLite 配置和运行统计。 |
+| `apps/admin-web/src/` | Svelte 与 TypeScript 管理后台。登录、渠道、额度、网关密钥和运行状态按功能组织。 |
+| `apps/admin-web/public/templates/` | 后台提供下载的 Excel 和 CSV 模板。 |
+| `shared/` | 管理页面与导入接口共用的搜索渠道名称和说明。 |
+| `test/`、`docs/` | 网关回归测试、设计和使用文档。 |
+
+先在项目根目录运行 `npm ci`。改后台页面时，启动网关后另开终端运行 `npm run dev:admin`。按 Vite 输出的地址打开 `/gateway-admin/`。开发服务器把管理接口转发到本机 `8080` 端口，可通过 `GATEWAY_DEV_TARGET` 指向另一个本地网关地址。
+
+`npm run build` 检查 Svelte 和 TypeScript 类型，生成后台静态文件。以网关进程提供后台时，构建后重启网关即可加载新资源。Docker 构建包含这个步骤，运行阶段由网关在 `/gateway-admin/` 提供页面。运行 `npm test` 会先构建后台，再验证生产资源路径和网关接口。
 
 ## 许可证
 

@@ -50,7 +50,7 @@ jobs:
             fi
             echo "TAGS"
           } >> "$GITHUB_OUTPUT"
-      - name: 执行回归测试
+      - name: 构建后台并执行回归测试
         run: |
           npm ci
           npm test

@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { read, utils, write } from 'xlsx';
-import { CHANNEL_REFERENCE } from '../src/admin/channel-reference.js';
-import { KEY_FORMAT, MAX_CHANNEL_KEYS, openConfigurationStore } from '../src/configuration.js';
-import { createGateway } from '../src/server.js';
-import { readSettings } from '../src/settings.js';
+import { CHANNEL_REFERENCE } from '../shared/channel-reference.js';
+import { KEY_FORMAT, MAX_CHANNEL_KEYS, openConfigurationStore } from '../apps/gateway/src/config/configuration.js';
+import { createGateway } from '../apps/gateway/src/http/server.js';
+import { readSettings } from '../apps/gateway/src/config/settings.js';
 
 const ADMIN = 'fixture-management-key-test-only';
 const CLIENT = 'fixture-client-key-original';
@@ -67,6 +68,15 @@ async function start(t, file, values = {}, model, providerReply) {
   return { admin, search, request, calls, close };
 }
 
+function exportMcp(fixture, body, token = ADMIN) {
+  return fixture.admin({ method: 'POST', body, token }, '/api/mcp-config');
+}
+
+function listMcpTools(fixture, token, path = '/v1/mcp') {
+  return fixture.request(path, { method: 'POST', token, headers: { Accept: 'application/json, text/event-stream' },
+    body: { jsonrpc: '2.0', id: 1, method: 'tools/list' } });
+}
+
 test('管理后台用独立的 Bearer 密钥，匿名页面和管理响应只含脱敏数据', async (t) => {
   const { directory, file } = dataFile();
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -75,8 +85,18 @@ test('管理后台用独立的 Bearer 密钥，匿名页面和管理响应只含
   assert.equal(page.status, 200);
   assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
   const html = await page.text();
-  assert.match(html, /管理员密钥/);
-  assert.match(html, /运行状态/);
+  assert.match(html, /搜索网关管理后台/);
+  assert.equal(await (await f.request(ADMIN_PREFIX + '/')).text(), html);
+  const assets = [...html.matchAll(/(?:src|href)="(\/gateway-admin\/assets\/[^"]+)"/g)].map((match) => match[1]);
+  assert.ok(assets.some((path) => path.endsWith('.js')));
+  assert.ok(assets.some((path) => path.endsWith('.css')));
+  for (const path of assets) {
+    const asset = await f.request(path);
+    assert.equal(asset.status, 200);
+    assert.match(asset.headers.get('content-type'), path.endsWith('.js') ? /javascript/ : /text\/css/);
+    const source = await asset.text();
+    assert.ok(source.length > 0 && !source.includes(ADMIN) && !source.includes(TAVILY_OK));
+  }
   assert.ok(!html.includes(ADMIN) && !html.includes(TAVILY_OK));
   for (const response of [await f.admin({ token: undefined }), await f.admin({ token: CLIENT }),
     await f.request(`${ADMIN_PREFIX}/api/config?key=${ADMIN}`)]) {
@@ -161,6 +181,112 @@ test('后台会话支持读取和复制渠道密钥，退出后立即失效', as
   assert.equal((await f.search(token)).status, 401);
   assert.equal((await f.admin({ method: 'DELETE', token }, sessionRoute)).status, 200);
   assert.equal((await f.admin({ token })).status, 401);
+});
+
+test('后台生成 MCP 专用密钥后即时生效，重启后可再次复制', async (t) => {
+  const { directory, file } = dataFile();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const forwarded = [];
+  const upstream = createServer((req, res) => {
+    forwarded.push(req.headers.authorization);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{"data":[]}');
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => new Promise((resolve) => { upstream.close(resolve); upstream.closeAllConnections(); }));
+  const env = { GATEWAY_API_KEYS: '', MCP_USAGE_ADMIN_KEYS: '', NEW_API_AUTH: 'on',
+    NEW_API_BASE_URL: 'http://127.0.0.1:' + upstream.address().port };
+  const f = await start(t, file, env);
+  const initial = await (await f.admin()).json();
+  assert.deepEqual(initial.mcp, { enabled: true, path: '/v1/mcp' });
+  assert.equal(initial.gatewayKeys.length, 0);
+  const create = { revision: initial.revision, keyId: null };
+  assert.equal((await exportMcp(f, create, CLIENT)).status, 401);
+  const exported = await exportMcp(f, create);
+  assert.equal(exported.status, 200);
+  assert.equal(exported.headers.get('cache-control'), 'no-store');
+  const { secret, keyId, config } = await exported.json();
+  assert.equal(config.gatewayKeys[0].id, keyId);
+  assert.equal(config.gatewayKeys[0].mcpOnly, true);
+  assert.equal(config.gatewayKeys[0].mcpCopyAvailable, true);
+  assert.equal(config.gatewayKeys[0].usageAdmin, false);
+  assert.ok(!JSON.stringify(config).includes(secret));
+  assert.ok(!readFileSync(file).includes(Buffer.from(secret)));
+  assert.equal((await exportMcp(f, create)).status, 409);
+  const tools = await listMcpTools(f, secret);
+  assert.equal(tools.status, 200);
+  assert.match(await tools.text(), /web_search/);
+  assert.equal((await f.search(secret)).status, 401);
+  assert.equal((await f.request('/v1/models', { token: secret })).status, 401);
+  assert.equal((await f.request('/v1/models', { token: CLIENT })).status, 200);
+  assert.deepEqual(forwarded, ['Bearer ' + CLIENT]);
+
+  config.gatewayKeys[0].label = '代理测试密钥';
+  const renamed = await f.admin({ method: 'PUT', body: config });
+  assert.equal(renamed.status, 200);
+  await f.close();
+
+  const restarted = await start(t, file, env);
+  const current = await (await restarted.admin()).json();
+  assert.equal(current.gatewayKeys[0].label, '代理测试密钥');
+  assert.equal(current.gatewayKeys[0].mcpOnly, true);
+  const repeated = await exportMcp(restarted, { revision: current.revision, keyId });
+  assert.equal(repeated.status, 200);
+  const repeatedData = await repeated.json();
+  assert.equal(repeatedData.secret, secret);
+  assert.equal(repeatedData.config.revision, current.revision);
+  assert.equal((await listMcpTools(restarted, secret, '/mcp')).status, 200);
+  current.gatewayKeys[0].enabled = false;
+  assert.equal((await restarted.admin({ method: 'PUT', body: current })).status, 200);
+  assert.equal((await listMcpTools(restarted, secret)).status, 401);
+  assert.equal((await exportMcp(restarted, { revision: current.revision + 1, keyId })).status, 404);
+});
+
+test('已有密钥验证原值后可复用加密副本，更换管理员密钥时可重新验证', async (t) => {
+  const { directory, file } = dataFile();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = await start(t, file);
+  const original = await (await f.admin()).json();
+  assert.equal(original.gatewayKeys[0].mcpCopyAvailable, false);
+  const keyId = original.gatewayKeys[0].id;
+  const selected = { revision: original.revision, keyId };
+  assert.equal((await exportMcp(f, selected)).status, 422);
+  assert.equal((await exportMcp(f, { ...selected, secret: NEW_CLIENT })).status, 400);
+  const verified = await exportMcp(f, { ...selected, secret: CLIENT });
+  assert.equal(verified.status, 200);
+  const { secret, config } = await verified.json();
+  assert.equal(secret, CLIENT);
+  assert.equal(config.gatewayKeys[0].mcpCopyAvailable, true);
+  assert.equal(config.gatewayKeys[0].mcpOnly, false);
+  assert.ok(!JSON.stringify(config).includes(CLIENT));
+  assert.ok(!readFileSync(file).includes(Buffer.from(CLIENT)));
+  const reuse = await exportMcp(f, { revision: config.revision, keyId });
+  assert.equal((await reuse.json()).secret, CLIENT);
+  assert.equal((await f.search(CLIENT)).status, 200);
+  await f.close();
+
+  const changedAdmin = 'fixture-rotated-management-key';
+  const restarted = await start(t, file, { GATEWAY_ADMIN_KEY: changedAdmin });
+  const rotated = await (await restarted.admin({ token: changedAdmin })).json();
+  assert.equal(rotated.gatewayKeys[0].mcpCopyAvailable, false);
+  assert.equal((await listMcpTools(restarted, CLIENT)).status, 200);
+  const copy = { revision: rotated.revision, keyId };
+  assert.equal((await exportMcp(restarted, copy, changedAdmin)).status, 422);
+  const recovered = await exportMcp(restarted, { ...copy, secret: CLIENT }, changedAdmin);
+  assert.equal((await recovered.json()).secret, CLIENT);
+});
+
+test('MCP 关闭时后台显示启用方式并保留现有密钥', async (t) => {
+  const { directory, file } = dataFile();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = await start(t, file, { MCP_ENABLED: 'off' });
+  const original = await (await f.admin()).json();
+  assert.equal(original.mcp.enabled, false);
+  const response = await exportMcp(f, { revision: original.revision, keyId: null });
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error.message, /MCP_ENABLED=on/);
+  assert.deepEqual(await (await f.admin()).json(), original);
 });
 
 test('渠道测试详情保留成功和失败的实际请求响应，并遮盖凭证', async (t) => {

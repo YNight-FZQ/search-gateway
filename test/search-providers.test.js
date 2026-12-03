@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createSearchService } from '../src/search.js';
-import { readSettings } from '../src/settings.js';
+import { createSearchService } from '../apps/gateway/src/web-tools/search.js';
+import { readSettings } from '../apps/gateway/src/config/settings.js';
 
 const HIT = { title: '系统公告', url: 'https://news.example.org/release', content: '这里是搜索摘要' };
 const BASE_ENV = { NEW_API_BASE_URL: 'http://new-api:3000', GATEWAY_API_KEYS: 'test-gateway', SEARCH_CACHE_SECONDS: '0' };
