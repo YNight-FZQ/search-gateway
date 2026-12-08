@@ -1,11 +1,6 @@
-const MASKED = '[已遮盖]';
-const PREVIEW_LENGTH = 32 * 1024;
+import { LOG_MASK as MASKED, redactLogSecrets, sensitiveLogField as sensitive } from '../observability/log-redaction.js';
 
-function sensitive(name) {
-  const field = name.toLowerCase().replace(/[^a-z0-9]/g, '');
-  return /authorization|apikey|accesstoken|refreshtoken|subscriptiontoken|securitytoken|sessionid|password|credential|clientsecret|setcookie|signature/.test(field)
-    || /^(?:key|secret|token|cookie|session|privatekey)$/.test(field);
-}
+const PREVIEW_LENGTH = 32 * 1024;
 
 export function createSearchTrace(key) {
   const exchanges = [];
@@ -19,8 +14,7 @@ export function createSearchTrace(key) {
   remember(key);
 
   function redact(text) {
-    for (const value of [...secrets].sort((a, b) => b.length - a.length)) text = text.replaceAll(value, MASKED);
-    return text.replace(/\b(Bearer|Basic)\s+[^\s"',;]+/gi, '$1 ' + MASKED);
+    return redactLogSecrets(text, [...secrets].sort((a, b) => b.length - a.length));
   }
 
   function safeHeaders(input) {

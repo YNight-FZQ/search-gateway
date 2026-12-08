@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fchmodSync, mkdirSync, openSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import * as z from 'zod/v4';
 import { createMcpKeyVault } from './mcp-key-vault.js';
+import { ensurePrivateFile } from './private-file.js';
 import { GatewayError, parseHttpAddress } from './settings.js';
 
 export const URL_CHANNELS = new Set(['searxng', 'custom']);
@@ -159,9 +160,7 @@ export async function openConfigurationStore(settings, filename = configurationF
   let DatabaseSync;
   try { ({ DatabaseSync } = await import('node:sqlite')); }
   catch { throw new Error('此 Node.js 需要使用 --experimental-sqlite 启动管理后台和配置数据库'); }
-  mkdirSync(dirname(filename), { recursive: true, mode: 0o700 });
-  const descriptor = openSync(filename, 'a', 0o600);
-  try { fchmodSync(descriptor, 0o600); } finally { closeSync(descriptor); }
+  ensurePrivateFile(filename);
   const db = new DatabaseSync(filename);
   try {
     db.exec('PRAGMA busy_timeout = 5000; CREATE TABLE IF NOT EXISTS configuration (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, data TEXT NOT NULL)');

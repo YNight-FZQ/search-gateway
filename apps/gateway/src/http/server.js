@@ -32,7 +32,7 @@ const KNOWN_PROXY_PATHS = new Set(['/v1/models', '/v1/responses/compact', '/v1/m
 const NEW_API_TOOL_PATHS = new Set(['/v1/alpha/search', '/v1/tools/search', '/v1/tools/fetch']);
 const ADMIN_LOG_PATHS = new Set(['/gateway-admin', '/gateway-admin/api/config', '/gateway-admin/api/runtime',
   '/gateway-admin/api/quotas', '/gateway-admin/api/test', '/gateway-admin/api/session',
-  '/gateway-admin/api/import', '/gateway-admin/api/copy-key', '/gateway-admin/api/mcp-config']);
+  '/gateway-admin/api/import', '/gateway-admin/api/copy-key', '/gateway-admin/api/mcp-config', '/gateway-admin/api/logs']);
 const HOP_HEADERS = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
 const unpackBody = { gzip: promisify(gunzip), br: promisify(brotliDecompress), deflate: promisify(inflate) };
 const PENDING_LIMIT = 128;
@@ -68,12 +68,14 @@ function sendJson(res, status, body, headers = {}) {
   res.end(payload);
 }
 
-function fail(res, protocol, status, message) {
+function fail(res, protocol, status, message, capture) {
   const type = status === 401 ? 'authentication_error' : status === 403 ? 'permission_error' :
     status === 429 ? 'rate_limit_error' : status < 500 ? 'invalid_request_error' : (protocol === 'messages' ? 'api_error' : 'server_error');
   const error = { type, message };
   if (res.headersSent) return writeModelStreamError(res, protocol, error);
-  return sendJson(res, status, { ...(protocol === 'messages' ? { type: 'error' } : {}), error });
+  const body = { ...(protocol === 'messages' ? { type: 'error' } : {}), error };
+  capture?.(body);
+  return sendJson(res, status, body);
 }
 
 async function readBody(req, limit) {
@@ -254,7 +256,7 @@ function withoutSearchBeta(headers) {
   else delete headers['anthropic-beta'];
 }
 
-export function createGateway(settings, { fetchRequest = fetch, pageTransport, configurationStore,
+export function createGateway(settings, { fetchRequest = fetch, pageTransport, configurationStore, requestLogs,
   logger = createLogger(settings.logLevel) } = {}) {
   const environmentOwners = new Set(settings.gatewayApiKeys.map(tokenOwner));
   let routing = configurationStore ? materializeConfiguration(configurationStore.read().data, settings.adminKey) : {
@@ -265,6 +267,15 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
   const runtime = { ...settings, ...routing };
   const usage = createUsageService(runtime, fetchRequest);
   const trafficLogger = settings.accessLog ? logger : logger.child({}, { level: 'silent' });
+  function requestRecorder(fields) {
+    const write = eventWriter(trafficLogger.child(fields));
+    const history = requestLogs?.track(fields);
+    function record(event) {
+      write(event);
+      history?.record(event);
+    }
+    return { record, history };
+  }
   const limitDirectRequests = minuteLimiter(settings.directRate, '此令牌的独立网页请求已达到每分钟上限', 'direct_request_rate_limit');
   const searchBackend = createSearchService(runtime, fetchRequest, usage);
   const pageBackend = createPageService(settings, { ...pageTransport, extract: searchBackend.extract });
@@ -272,7 +283,7 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
   const codexSearch = createCodexSearch(settings.maxSearchCalls);
   const responsePending = new Map();
   const admin = settings.adminKey && configurationStore ? createAdminHandler({
-    adminKey: settings.adminKey, store: configurationStore, searchBackend, usage, sendJson, readBody,
+    adminKey: settings.adminKey, store: configurationStore, searchBackend, usage, requestLogs, sendJson, readBody,
     mcp: { enabled: settings.mcpEnabled, path: MCP_PATH },
     applyRouting(next, { configureSearch = true } = {}) {
       if (configureSearch) {
@@ -483,8 +494,8 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
     const requestId = randomUUID();
     res.setHeader(REQUEST_ID_HEADER, requestId);
     const clientIp = clientIpFor(req, settings.trustedProxies);
-    const record = eventWriter(trafficLogger.child({ request_id: requestId, method: req.method,
-      client_ip: settings.logClientIp && clientIp ? clientIp : undefined }));
+    const { record, history } = requestRecorder({ request_id: requestId, method: req.method,
+      client_ip: settings.logClientIp && clientIp ? clientIp : undefined });
     record({ event: 'http.started' });
     const stop = new AbortController();
     const { signal } = stop;
@@ -531,7 +542,7 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
       if (isAdminPath(path)) {
         route = ADMIN_LOG_PATHS.has(path) ? path : '/gateway-admin/*';
         if (!admin) throw new GatewayError(404, '管理后台尚未启用');
-        return await admin(req, res, path, signal);
+        return await admin(req, res, path, signal, requestUrl.searchParams);
       }
       if (req.method === 'GET' && path === '/healthz') {
         route = '/healthz';
@@ -595,14 +606,17 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
         return await forward(url, { replacement: raw });
       }
       if (direct) {
+        history?.captureRequest(body, [token, req.headers['x-api-key'], settings.adminKey], routing.searchProviders);
         limitDirectRequests(owner);
         const result = await withinWebTime(signal, (webSignal) => directResult(path, body, {
           ...webTools(record), codexSearch, owner, signal: webSignal, maxCalls: settings.maxSearchCalls,
         }));
         if (typeof result === 'string') {
+          history?.captureResponse(result, 'markdown');
           res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
           return res.end(result);
         }
+        history?.captureResponse(result);
         return sendJson(res, 200, result);
       }
       streaming = body.stream === true;
@@ -629,15 +643,16 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
       if (status >= 500 && !(error instanceof GatewayError)) {
         logger.error({ event: 'gateway.error', request_id: requestId, route, ...fields }, '网关处理请求失败');
       }
-      return fail(res, protocol, status, error instanceof GatewayError ? error.message : '网关请求处理失败');
+      return fail(res, protocol, status, error instanceof GatewayError ? error.message : '网关请求处理失败',
+        history?.captureResponse);
     }
   });
   server.on('upgrade', (req, socket, head) => {
     const started = performance.now();
     const requestId = randomUUID();
     const clientIp = clientIpFor(req, settings.trustedProxies);
-    const record = eventWriter(trafficLogger.child({ request_id: requestId, method: req.method, route: 'new_api_websocket',
-      client_ip: settings.logClientIp && clientIp ? clientIp : undefined }));
+    const { record } = requestRecorder({ request_id: requestId, method: req.method, route: 'new_api_websocket',
+      client_ip: settings.logClientIp && clientIp ? clientIp : undefined });
     let reported = false;
     let connectedAt;
     let authorization;
@@ -677,5 +692,6 @@ export function createGateway(settings, { fetchRequest = fetch, pageTransport, c
       socket.destroy();
     }
   });
+  if (requestLogs) server.once('close', () => void requestLogs.close());
   return server;
 }

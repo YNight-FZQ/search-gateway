@@ -119,6 +119,8 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
   }
   const logClientIp = env.LOG_CLIENT_IP || 'off';
   if (!['on', 'off'].includes(logClientIp)) throw new Error('LOG_CLIENT_IP 只接受 on、off');
+  const logBody = env.REQUEST_LOG_BODY || 'on';
+  if (!['on', 'off'].includes(logBody)) throw new Error('REQUEST_LOG_BODY 只接受 on、off');
 
   return {
     newApi,
@@ -156,6 +158,8 @@ export function readSettings(env = process.env, { storedConfiguration = false } 
     accessLog: env.ACCESS_LOG !== 'off',
     logLevel,
     logClientIp: logClientIp === 'on',
+    requestLogDays: integer('REQUEST_LOG_RETENTION_DAYS', 7, 0, 365),
+    requestLogBody: logBody === 'on',
     autoSearch,
   };
 }

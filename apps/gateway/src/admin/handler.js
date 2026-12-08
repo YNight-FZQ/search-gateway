@@ -3,12 +3,13 @@ import { loadAdminAssets } from './assets.js';
 import { parseChannelKeyImport } from './import.js';
 import { adminConfiguration, tokenOwner, URL_CHANNELS } from '../config/configuration.js';
 import { GatewayError } from '../config/settings.js';
+import { LOG_REQUEST_ID } from '../observability/request-logs.js';
 
 export const ADMIN_PATH = '/gateway-admin';
 export const isAdminPath = (path) => path === ADMIN_PATH || path.startsWith(ADMIN_PATH + '/');
 const ADMIN_SESSION_MS = 8 * 60 * 60 * 1000;
 
-export function createAdminHandler({ adminKey, store, searchBackend, usage, mcp, applyRouting, sendJson, readBody }) {
+export function createAdminHandler({ adminKey, store, searchBackend, usage, mcp, requestLogs, applyRouting, sendJson, readBody }) {
   const expected = Buffer.from(tokenOwner(adminKey), 'hex');
   const sessions = new Map();
   const assets = loadAdminAssets();
@@ -22,7 +23,7 @@ export function createAdminHandler({ adminKey, store, searchBackend, usage, mcp,
   }
   const configuration = () => ({ ...adminConfiguration(store.read(), searchBackend, store.mcpCopyAvailable), mcp });
 
-  return async (req, res, path, signal) => {
+  return async (req, res, path, signal, params) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -63,6 +64,19 @@ export function createAdminHandler({ adminKey, store, searchBackend, usage, mcp,
     }
     if (req.method === 'GET' && route === '/api/config') return sendJson(res, 200, configuration());
     if (req.method === 'GET' && route === '/api/runtime') return sendJson(res, 200, usage.runtimeStatus());
+    if (req.method === 'GET' && route === '/api/logs') {
+      const result = requestLogs ? await requestLogs.list(params) :
+        { enabled: false, bodyEnabled: false, retentionDays: 0, dropped: 0, items: [], nextCursor: null };
+      signal.throwIfAborted();
+      return sendJson(res, 200, result);
+    }
+    if (req.method === 'GET' && route.startsWith('/api/logs/')) {
+      const id = route.slice('/api/logs/'.length);
+      const result = LOG_REQUEST_ID.test(id) && await requestLogs?.get(id.toLowerCase());
+      signal.throwIfAborted();
+      if (!result) throw new GatewayError(404, '请求日志不存在或已过期');
+      return sendJson(res, 200, result);
+    }
     if (req.method === 'POST' && route === '/api/import') {
       const type = (req.headers['content-type'] ?? '').split(';', 1)[0].trim().toLowerCase();
       const raw = await readBody(req, 1024 * 1024);

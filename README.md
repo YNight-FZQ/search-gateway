@@ -76,7 +76,7 @@ node --experimental-sqlite --env-file=.env apps/gateway/src/main.js
 | `GATEWAY_TRUSTED_PROXIES` | 前置代理实际连接网关的 IP 或 CIDR，逗号分隔。留空或填 `none` 时按 TCP 直连地址转发客户端 IP。 |
 | `GATEWAY_API_KEYS` | 本地鉴权且没有管理后台时必填。填写允许访问网关的完整密钥，多个用英文逗号分隔，例如 `sk-user-a,sk-user-b`。后台启用时可从空列表开始添加。 |
 | `GATEWAY_ADMIN_KEY` | 可选。填写独立的管理员密钥以启用 `/gateway-admin`，可用 `openssl rand -hex 32` 生成。 |
-| `GATEWAY_DATA_DIR` | 持久化配置目录。Node.js 直接运行时默认 `.gateway-data`，Compose 使用 `/app/data` 上的 `gateway-data` 数据卷。 |
+| `GATEWAY_DATA_DIR` | 配置和请求日志的持久化目录。Node.js 直接运行时默认 `.gateway-data`，Compose 使用 `/app/data` 上的 `gateway-data` 数据卷。 |
 | `MCP_ENABLED` | 默认 `off`。设置 `on` 后开放 `/v1/mcp`。 |
 | `MCP_ALLOWED_ORIGINS` | 按需填写浏览器客户端的来源地址，例如 `https://app.example.org`。多个用英文逗号分隔。 |
 | `MCP_USAGE_ADMIN_KEYS` | 可选。环境变量模式下的额度访问权限，多个用英文逗号分隔。管理后台首次导入，后续可在网关密钥页调整。 |
@@ -92,6 +92,7 @@ node --experimental-sqlite --env-file=.env apps/gateway/src/main.js
 | `WEB_OPERATIONS_PER_MINUTE` | 默认 60 次，按网关客户端密钥在对话、独立接口和 MCP 之间共享。批量搜索和抓取逐项计数，MCP 站点抓取和站点地图各按一次工具操作计数。 |
 | `MAX_BODY_MB` | 默认 32 MiB（二进制兆字节），限制网关解析的请求体大小。 |
 | `ACCESS_LOG`、`LOG_LEVEL`、`LOG_CLIENT_IP` | 默认开启请求日志，级别为 `info`，客户端 IP 默认留空。 [请求日志](#请求日志) |
+| `REQUEST_LOG_RETENTION_DAYS`、`REQUEST_LOG_BODY` | 后台请求日志默认保留 7 天并保存独立搜索、抓取的脱敏正文预览。 [请求日志](#请求日志) |
 
 默认鉴权用环境变量或管理后台维护的密钥列表校验模型、独立工具、MCP 调用和 WebSocket 握手。使用完整密钥，保留实际的 `sk-` 前缀。`NEW_API_AUTH=on` 将原生 New API 请求的校验交给可信后端，网关专属接口继续使用网关密钥。`GET /healthz` 和来源获准的浏览器跨域预检可直接访问。 [鉴权与路径](./docs/同域名路由说明.md)
 
@@ -100,6 +101,14 @@ node --experimental-sqlite --env-file=.env apps/gateway/src/main.js
 通过环境变量模式运行时，改动 `.env` 后重新创建 Docker 容器或重启 Node.js 进程。启用持久化配置后，通过管理后台保存修改即可生效。
 
 ## 请求日志
+
+登录 `/gateway-admin` 后打开「请求日志」。可以按完成时间、接口、HTTP 状态码、处理结果、渠道或请求 ID 筛选。点击一条记录，可查看总耗时、New API 响应以及渠道密钥重试、冷却和切换等事件。管理员可以用响应头 `x-web-gateway-id` 中的请求 ID 定位一条记录。流式响应开始后失败时，状态码筛选使用实际错误状态码。
+
+独立搜索和抓取记录网关收到的 JSON 请求，以及网关返回的 JSON 或 Markdown（标记文本）正文预览。请求和响应预览分别最多 8 KiB、24 KiB，超出时会标记为已截断。预览会遮盖凭证字段、已知密钥、授权信息和网址中的凭证参数。模型和 MCP 请求保存摘要与内部事件。WebSocket 保存握手结果。
+
+后台已启用时，请求历史默认保留 7 天，由工作线程分批写入数据卷中的 `logs.sqlite`。健康检查、后台调用和 New API 网页流量跳过历史入库。写入队列积压或磁盘写入失败时，页面显示进程本次运行中未保存的记录数。配置 `REQUEST_LOG_RETENTION_DAYS=0` 可关闭后台日志，配置 `REQUEST_LOG_BODY=off` 可让新请求只保留摘要与内部事件。
+
+### 控制台日志
 
 网关用 Pino 将结构化日志以每行一条 JSON 输出到标准输出。日志字段包括 UTC 时间、级别、事件名和中文说明。用响应头 `x-web-gateway-id` 的值匹配日志里的 `request_id`，可以把请求及其中的渠道调用串起来。Docker Compose 的日志留存由部署环境的日志驱动管理。
 
@@ -113,7 +122,7 @@ node --experimental-sqlite --env-file=.env apps/gateway/src/main.js
 
 排查流式失败时同时看 `status_code` 和 `error_status_code`。例如已发送 HTTP `200` 后模型续答返回 `503`，前者保持 `200`，后者记 `503`，`outcome` 为 `error`。连接提前关闭且无法归因为上游错误时，`outcome` 为 `aborted`。常见的 `error_code` 包括 `gateway_auth_required`（鉴权失败）、`direct_request_rate_limit`（接口限流）、`web_operation_rate_limit`（网页操作限流）和 `web_request_timeout`（联网请求总时限）。
 
-日志只记录预定义路由和诊断字段。密钥、Cookie、查询参数、提示词、搜索词和抓取正文均排除在外。需要查客户端 IP 时，设置 `LOG_CLIENT_IP=on`，地址来自可信代理链。将 `LOG_LEVEL` 设为 `debug` 可查看请求开始、成功的健康检查和因冷却而跳过的密钥。`ACCESS_LOG=off` 可关闭请求事件。 [环境变量说明](./docs/环境变量说明.md)
+控制台记录预定义路由和诊断字段。设置 `LOG_CLIENT_IP=on` 后，控制台与后台的请求日志都会记录可信代理链中的客户端 IP。将 `LOG_LEVEL` 设为 `debug` 可在控制台查看请求开始、成功的健康检查和因冷却而跳过的密钥。`ACCESS_LOG=off` 同时关闭控制台请求事件与后台日志。 [环境变量说明](./docs/环境变量说明.md)
 
 ```sh
 docker compose logs --tail=100 search-gateway

@@ -6,6 +6,7 @@ apps/admin-web/dist
 *.log
 .gateway-data
 gateway.sqlite*
+logs.sqlite*
 test
 docs
 README.md
